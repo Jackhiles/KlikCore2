@@ -53,6 +53,13 @@ rfd = "0.15"
 [target.'cfg(target_os = "android")'.dependencies]
 ndk-context = "0.1"
 
+[profile.release]
+# One codegen unit and whole-program (link-time) optimisation: slower to build, faster to
+# run (the event interpreter and collision tests inline across modules). Panics still
+# unwind: a failing event is caught and reported instead of closing the game.
+lto = "fat"
+codegen-units = 1
+
 [profile.dev]
 # Decompressing large image banks is painfully slow without optimisation.
 opt-level = 1

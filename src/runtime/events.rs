@@ -1405,9 +1405,16 @@ impl Runtime {
                 let Some(other) = Self::param_object(c, 0) else {
                     return false;
                 };
-                let others = self.candidates(other, sel);
-                let edge = c.num == -14;
                 let mine = self.candidates(oi, sel);
+                let edge = c.num == -14;
+                // Nothing of this object is left to test (earlier conditions removed every
+                // instance): nothing can overlap, and the other side (often thousands of
+                // tiles) needn't be measured.
+                if mine.is_empty() && !edge {
+                    sel.insert(oi, Vec::new());
+                    return false;
+                }
+                let others = self.candidates(other, sel);
                 // Bounding boxes once per instance; only touching boxes get the full test.
                 let boxes = |list: &[usize]| -> Vec<(f64, f64, f64, f64)> {
                     list.iter().map(|&k| self.bounds_of(k)).collect()

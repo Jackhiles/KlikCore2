@@ -159,7 +159,27 @@ impl Mask {
 /// Time spent and run count per (frame, event).
 pub type EventProfile = HashMap<(usize, usize), (std::time::Duration, u64)>;
 
-type ObstacleCache = ((u64, usize), Vec<(usize, u16, (f64, f64, f64, f64))>);
+/// Obstacles gathered for one tick: (tick, instance count) they were gathered at, the
+/// list (instance, obstacle kind, box), and a grid of list positions by area, so a test
+/// only looks at obstacles near the object (levels have thousands of solid tiles).
+struct ObstacleCache {
+    key: (u64, usize),
+    /// What the obstacles looked like when gathered (see `obstacle_fingerprint`): the
+    /// list and grid are rebuilt only when it changes.
+    print: u64,
+    list: Vec<(usize, u16, (f64, f64, f64, f64))>,
+    grid: HashMap<(i32, i32), Vec<u32>>,
+}
+
+/// Side of an obstacle grid cell, in pixels.
+const OBSTACLE_CELL: f64 = 128.0;
+
+/// Grid cells a box covers.
+fn obstacle_cells((x, y, w, h): (f64, f64, f64, f64)) -> impl Iterator<Item = (i32, i32)> {
+    let c = |v: f64| (v / OBSTACLE_CELL).floor() as i32;
+    let (x0, y0, x1, y1) = (c(x), c(y), c((x + w).max(x)), c((y + h).max(y)));
+    (y0..=y1).flat_map(move |cy| (x0..=x1).map(move |cx| (cx, cy)))
+}
 
 /// What a global object keeps between frames.
 #[derive(Debug, Clone)]
@@ -880,24 +900,90 @@ impl Runtime {
         }
     }
 
+    /// A hash of everything that decides the obstacles' boxes: which instances they are,
+    /// their position, image, scale and angle.
+    fn obstacle_fingerprint(&self) -> u64 {
+        let mut h: u64 = self.instances.len() as u64;
+        for (k, i) in self.instances.iter().enumerate() {
+            if i.destroyed || !i.background || i.obstacle == 0 {
+                continue;
+            }
+            for v in [
+                k as u64,
+                i.obstacle as u64,
+                i.x.to_bits(),
+                i.y.to_bits(),
+                i.scale_x.to_bits(),
+                i.scale_y.to_bits(),
+                i.angle.to_bits(),
+                (i.anim.anim as u64) << 32 | i.anim.frame as u64,
+                (i.anim.forced_anim.map_or(u32::MAX as u64, |a| a as u64)) << 32
+                    | i.anim.forced_frame.map_or(u32::MAX as u64, |f| f as u64),
+                i.anim.dir as u64,
+            ] {
+                h = (h.rotate_left(5) ^ v).wrapping_mul(0x51_7cc1_b727_220a_95);
+            }
+        }
+        h
+    }
+
     /// Index of the first obstacle (solid, or also platform when `platforms`) the instance overlaps.
     pub(crate) fn obstacle_hit(&self, idx: usize, platforms: bool) -> Option<usize> {
-        // Obstacles (and their boxes) are gathered once per tick; they rarely move.
+        // Obstacles (and their boxes) are checked once per tick and gathered again only when
+        // one changed (they rarely move).
         let key = (self.tick, self.instances.len());
         let mut cache = self.obstacle_cache.borrow_mut();
-        if cache.as_ref().is_none_or(|(k, _)| *k != key) {
-            let list = self
+        let stale = match cache.as_mut() {
+            Some(c) if c.key == key => false,
+            Some(c) => {
+                let print = self.obstacle_fingerprint();
+                let same = c.print == print;
+                c.key = key;
+                !same
+            }
+            None => true,
+        };
+        if stale {
+            let list: Vec<_> = self
                 .instances
                 .iter()
                 .enumerate()
                 .filter(|(_, i)| !i.destroyed && i.background && i.obstacle != 0)
                 .map(|(o, i)| (o, i.obstacle, self.bounds_of(o)))
                 .collect();
-            *cache = Some((key, list));
+            let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::default();
+            for (k, &(_, _, b)) in list.iter().enumerate() {
+                // A huge obstacle (a whole-level floor) would fill many cells: cap the
+                // cells per box; such boxes are rare and land in a shared overflow cell.
+                if obstacle_cells(b).take(257).count() > 256 {
+                    grid.entry((i32::MIN, i32::MIN)).or_default().push(k as u32);
+                    continue;
+                }
+                for cell in obstacle_cells(b) {
+                    grid.entry(cell).or_default().push(k as u32);
+                }
+            }
+            *cache = Some(ObstacleCache { key, print: self.obstacle_fingerprint(), list, grid });
         }
-        let (ax, ay, aw, ah) = self.bounds_of(idx);
-        let list = &cache.as_ref().expect("filled").1;
-        list.iter().find_map(|&(o, kind, (bx, by, bw, bh))| {
+        let a = self.bounds_of(idx);
+        let (ax, ay, aw, ah) = a;
+        let c = cache.as_ref().expect("filled");
+        // Candidates near the object, in list order (the first hit wins, as before).
+        let mut near: Vec<u32> = c.grid.get(&(i32::MIN, i32::MIN)).cloned().unwrap_or_default();
+        let big = obstacle_cells(a).take(257).count() > 256;
+        if big {
+            near = (0..c.list.len() as u32).collect();
+        } else {
+            for cell in obstacle_cells(a) {
+                if let Some(v) = c.grid.get(&cell) {
+                    near.extend_from_slice(v);
+                }
+            }
+            near.sort_unstable();
+            near.dedup();
+        }
+        near.iter().find_map(|&k| {
+            let (o, kind, (bx, by, bw, bh)) = c.list[k as usize];
             let kind_ok = kind == 1 || (platforms && kind == 2);
             let boxes = ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah;
             (o != idx && kind_ok && boxes && self.overlaps_pub(idx, o)).then_some(o)
