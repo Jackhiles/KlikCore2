@@ -240,8 +240,17 @@ impl IniPlus {
 }
 
 impl Extension for IniPlus {
-    fn condition(&self, _: usize, _: &[Value], _: Comparison, _: &SaveFs) -> Option<bool> {
-        None
+    /// Conditions (inferred from use: a game shows its "continue" code only when its save
+    /// group and item exist): -84 a group exists, -85 an item exists in a group.
+    fn condition(&self, idx: usize, args: &[Value], _: Comparison, fs: &SaveFs) -> Option<bool> {
+        self.ready(fs);
+        let ini = self.ini.borrow();
+        let group = |g: &str| ini.data.iter().find(|(n, _)| n.eq_ignore_ascii_case(g.trim()));
+        match idx {
+            3 => Some(group(&arg_s(args, 0)).is_some()),
+            4 => Some(ini.get(arg_s(args, 0).trim(), arg_s(args, 1).trim()).is_some()),
+            _ => None,
+        }
     }
 
     fn action(&mut self, idx: usize, args: &[Value], fs: &SaveFs) -> bool {
@@ -270,6 +279,8 @@ impl Extension for IniPlus {
                 let v = args.get(3).map(|v| v.to_string()).unwrap_or_default();
                 ini.set(&arg_s(args, 0), &arg_s(args, 1), v, fs);
             }
+            // Delete a group (a game's "delete save" button).
+            28 => ini.delete(&arg_s(args, 0), None, fs),
             _ => return false,
         }
         true

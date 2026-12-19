@@ -10,8 +10,11 @@ pub const CHANNELS: usize = 48;
 #[derive(Debug, Clone, PartialEq)]
 pub enum AudioCommand {
     /// Start `handle` at `start_ms`. `looped` repeats until stopped; `pan` is -1 (left) .. 1 (right).
-    Play { handle: u32, looped: bool, volume: f32, pan: f32, start_ms: f64 },
+    /// `speed` is the playback rate: 1 = the sample's own frequency, 2 = an octave up.
+    Play { handle: u32, looped: bool, volume: f32, pan: f32, start_ms: f64, speed: f32 },
     Stop { handle: u32 },
+    /// Change a playing sample's rate (a frequency change).
+    SetSpeed { handle: u32, speed: f32 },
     StopAll,
     SetVolume { handle: u32, volume: f32 },
     /// Music bank (MIDI): play `handle` `loops` times (0 = forever).
@@ -44,6 +47,20 @@ struct Playing {
     paused: bool,
     /// Playback position when paused.
     paused_at: f64,
+    /// Rate against the sample's own frequency (1 = normal). Positions and lengths are in
+    /// the sample's own time, so a sound played at 2x ends in half the time.
+    speed: f64,
+}
+
+impl Playing {
+    /// Position in the sample, in ms.
+    fn pos(&self, now: f64) -> f64 {
+        if self.paused {
+            self.paused_at
+        } else {
+            (now - self.started_ms) * self.speed
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +69,8 @@ pub struct AudioState {
     playing: Vec<Playing>,
     /// Known sample lengths in ms (exact from the backend, or estimated).
     pub durations: HashMap<u32, f64>,
+    /// Samples' own frequencies in Hz (from their headers).
+    pub rates: HashMap<u32, f64>,
     pub main_volume: f64,
     pub channel_volume: [f64; CHANNELS + 1],
     pub sample_volume: HashMap<u32, f64>,
@@ -70,6 +89,7 @@ impl Default for AudioState {
             commands: Vec::new(),
             playing: Vec::new(),
             durations: HashMap::new(),
+            rates: HashMap::new(),
             main_volume: 100.0,
             channel_volume: [100.0; CHANNELS + 1],
             sample_volume: HashMap::new(),
@@ -88,7 +108,7 @@ impl AudioState {
             return None;
         }
         let d = self.durations.get(&p.handle).copied().unwrap_or(0.0);
-        Some(p.started_ms + d * p.loops as f64)
+        Some(p.started_ms + d * p.loops as f64 / p.speed)
     }
 
     fn effective_volume(&self, handle: u32, channel: Option<usize>) -> f32 {
@@ -110,6 +130,7 @@ impl AudioState {
             volume: self.effective_volume(p.handle, p.channel),
             pan: self.effective_pan(p.handle, p.channel),
             start_ms,
+            speed: p.speed as f32,
         }
     }
 
@@ -128,7 +149,7 @@ impl AudioState {
         self.playing.retain(|p| {
             let done = !p.paused && p.loops > 0 && {
                 let d = durations.get(&p.handle).copied().unwrap_or(0.0);
-                now >= p.started_ms + d * p.loops as f64
+                now >= p.started_ms + d * p.loops as f64 / p.speed
             };
             if done {
                 finished.push(p.handle);
@@ -150,7 +171,7 @@ impl AudioState {
         }
         // Restarting a sample replaces its previous playback.
         self.stop_sample(handle);
-        let p = Playing { handle, channel, started_ms: self.clock_ms, loops, paused: false, paused_at: 0.0 };
+        let p = Playing { handle, channel, started_ms: self.clock_ms, loops, paused: false, paused_at: 0.0, speed: 1.0 };
         let cmd = self.play_command(&p, 0.0);
         self.playing.push(p);
         self.commands.push(cmd);
@@ -224,7 +245,7 @@ impl AudioState {
                 continue;
             }
             if paused {
-                let at = now - p.started_ms;
+                let at = p.pos(now);
                 cmds.push(AudioCommand::Stop { handle: p.handle });
                 let p = &mut self.playing[i];
                 p.paused = true;
@@ -234,7 +255,7 @@ impl AudioState {
                 cmds.push(self.play_command(p, at));
                 let p = &mut self.playing[i];
                 p.paused = false;
-                p.started_ms = now - at;
+                p.started_ms = now - at / p.speed;
             }
         }
         self.commands.extend(cmds);
@@ -247,7 +268,7 @@ impl AudioState {
             .playing
             .iter()
             .filter(|p| !p.paused && filter(p.handle, p.channel))
-            .map(|p| self.play_command(p, now - p.started_ms))
+            .map(|p| self.play_command(p, p.pos(now)))
             .collect();
         self.commands.extend(cmds);
     }
@@ -261,8 +282,9 @@ impl AudioState {
             if p.paused || !filter(p.handle, p.channel) {
                 continue;
             }
+            let speed = p.speed;
             cmds.push(self.play_command(p, ms));
-            self.playing[i].started_ms = now - ms;
+            self.playing[i].started_ms = now - ms / speed;
         }
         self.commands.extend(cmds);
     }
@@ -294,13 +316,38 @@ impl AudioState {
     }
 
     pub fn position_ms(&self, handle: u32) -> f64 {
-        self.playing.iter().find(|p| p.handle == handle).map_or(0.0, |p| {
-            if p.paused {
-                p.paused_at
-            } else {
-                self.clock_ms - p.started_ms
+        self.playing.iter().find(|p| p.handle == handle).map_or(0.0, |p| p.pos(self.clock_ms))
+    }
+
+    /// Frequency in Hz of the first playing sound that `filter` accepts (0 if none, or if
+    /// its own frequency is unknown).
+    pub fn frequency(&self, filter: impl Fn(u32, Option<usize>) -> bool) -> f64 {
+        self.playing
+            .iter()
+            .find(|p| filter(p.handle, p.channel))
+            .and_then(|p| self.rates.get(&p.handle).map(|r| (r * p.speed).round()))
+            .unwrap_or(0.0)
+    }
+
+    /// Play the sounds `filter` accepts at `hz` (their own frequency gives normal speed).
+    /// It lasts while they play; a sound played again starts at its own frequency.
+    pub fn set_frequency(&mut self, filter: impl Fn(u32, Option<usize>) -> bool, hz: f64) {
+        let now = self.clock_ms;
+        let mut cmds = Vec::new();
+        for p in self.playing.iter_mut().filter(|p| filter(p.handle, p.channel)) {
+            let Some(&rate) = self.rates.get(&p.handle) else { continue };
+            if rate <= 0.0 || hz <= 0.0 {
+                continue;
             }
-        })
+            let speed = (hz / rate).clamp(0.01, 16.0);
+            let pos = p.pos(now);
+            p.speed = speed;
+            if !p.paused {
+                p.started_ms = now - pos / speed;
+                cmds.push(AudioCommand::SetSpeed { handle: p.handle, speed: speed as f32 });
+            }
+        }
+        self.commands.extend(cmds);
     }
 
     /// Re-send volumes after a volume change.
@@ -371,6 +418,26 @@ mod tests {
             other => panic!("expected a play command, got {other:?}"),
         }
         assert!((a.position_ms(1) - 1_500.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn frequency_change_speeds_up_and_ends_sooner() {
+        let mut a = AudioState::default();
+        a.durations.insert(1, 1000.0);
+        a.rates.insert(1, 22050.0);
+        a.play(1, Some(1), 1);
+        assert_eq!(a.frequency(|_, c| c == Some(1)), 22050.0);
+        a.update(200.0);
+        a.set_frequency(|_, c| c == Some(1), 44100.0);
+        assert_eq!(a.frequency(|_, c| c == Some(1)), 44100.0);
+        assert!((a.position_ms(1) - 200.0).abs() < 1.0);
+        a.update(100.0);
+        assert!((a.position_ms(1) - 400.0).abs() < 1.0);
+        // 600 ms of sample left at double speed: done 300 ms later.
+        a.update(290.0);
+        assert!(a.is_sample_playing(1));
+        a.update(20.0);
+        assert!(!a.is_sample_playing(1));
     }
 
     #[test]

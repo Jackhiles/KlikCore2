@@ -5,6 +5,7 @@
 //! expression 0. Each supported extension maps those indices to behaviour here.
 
 mod clock;
+mod get;
 pub mod ctrlx;
 mod gsx;
 mod inert;
@@ -112,6 +113,7 @@ pub fn create(name: &str, data: Option<&[u8]>, shared: &Shared) -> Option<Box<dy
         "kccursor" => Some(Box::new(inert::Inert)),
         "kcsyso" => Some(Box::new(SystemInfo)),
         "moo2" => Some(Box::new(moo::Moo::new(shared.tick.clone()))),
+        "get" => Some(Box::new(get::Get::new(shared.tick.clone()))),
         "encryption" => Some(Box::new(misc::Encryption)),
         "parser" => Some(Box::new(misc::Parser::from_data(data))),
         "stringtokenizer" => Some(Box::new(misc::Tokenizer::default())),

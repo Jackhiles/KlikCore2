@@ -648,6 +648,56 @@ impl Sprite {
     }
 }
 
+/// A small deterministic hash (0..1) for effects that change every few ticks.
+fn fx_noise(a: u64, b: u64) -> f32 {
+    let mut x = a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    x ^= x >> 31;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 29;
+    (x >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// The glitch shader, drawn natively: a red / cyan split and horizontal slices that jump
+/// sideways, changing every 3 ticks.
+fn draw_glitch(sp: &Sprite, p: Vec2, size: Vec2, tint: [u8; 4], tick: u64, scale: f32) {
+    let seed = tick / 3;
+    let a = tint[3] as f32 / 255.0;
+    let split = (2.0 + 4.0 * fx_noise(seed, 99)) * scale;
+    let whole = DrawTextureParams { dest_size: Some(size), source: Some(sp.src), ..Default::default() };
+    draw_texture_ex(&sp.tex, p.x - split, p.y, Color::new(1.0, 0.0, 0.0, 0.45 * a), whole.clone());
+    draw_texture_ex(&sp.tex, p.x + split, p.y, Color::new(0.0, 1.0, 1.0, 0.45 * a), whole);
+    const SLICES: usize = 16;
+    let (sh, dh) = (sp.src.h / SLICES as f32, size.y / SLICES as f32);
+    for k in 0..SLICES {
+        let n = fx_noise(seed, k as u64);
+        let off = if n < 0.3 { (fx_noise(seed, k as u64 + 50) - 0.5) * 0.12 * size.x } else { 0.0 };
+        let params = DrawTextureParams {
+            dest_size: Some(vec2(size.x, dh)),
+            source: Some(sp.sub(0.0, k as f32 * sh, sp.src.w, sh)),
+            ..Default::default()
+        };
+        draw_texture_ex(&sp.tex, p.x + off, p.y + k as f32 * dh, rgba(tint), params);
+    }
+}
+
+/// The waving-flag shader, drawn natively: vertical strips moved up and down by a sine
+/// wave that travels across, still at the left edge (the pole).
+fn draw_flag(sp: &Sprite, p: Vec2, size: Vec2, tint: [u8; 4], tick: u64, scale: f32) {
+    const STRIPS: usize = 32;
+    let (sw, dw) = (sp.src.w / STRIPS as f32, size.x / STRIPS as f32);
+    let amp = 0.04 * size.y.max(8.0 * scale);
+    for k in 0..STRIPS {
+        let u = k as f32 / STRIPS as f32;
+        let dy = (tick as f32 * 0.12 - u * 6.0).sin() * amp * u;
+        let params = DrawTextureParams {
+            dest_size: Some(vec2(dw + 0.5, size.y)),
+            source: Some(sp.sub(k as f32 * sw, 0.0, sw, sp.src.h)),
+            ..Default::default()
+        };
+        draw_texture_ex(&sp.tex, p.x + k as f32 * dw, p.y + dy, rgba(tint), params);
+    }
+}
+
 const ATLAS_SIZE: u32 = 2048;
 /// Images up to this size (each side) are packed into atlas pages.
 const ATLAS_MAX: u32 = 256;
@@ -734,6 +784,30 @@ impl Textures {
         let t = Texture2D::from_rgba8(img.width as u16, img.height as u16, &img.pixels);
         // A replacement at another resolution is scaled to the original's size.
         t.set_filter(if resized { FilterMode::Linear } else { FilterMode::Nearest });
+        let sprite = Sprite { src: Rect::new(0.0, 0.0, img.width as f32, img.height as f32), tex: t };
+        self.bytes += img.pixels.len();
+        self.map.insert(handle, (Some(sprite.clone()), img.pixels.len(), clock, None));
+        Some(sprite)
+    }
+
+    /// Image `src` with colour swaps applied ("replace colour"), cached under `handle`.
+    fn get_recolored(&mut self, g: &GameData, handle: u32, src: u32, swaps: &[([u8; 3], [u8; 3])]) -> Option<Sprite> {
+        let clock = self.clock;
+        if let Some(e) = self.map.get_mut(&handle) {
+            e.2 = clock;
+            return e.0.clone();
+        }
+        let mut img = self.mods.image(src).or_else(|| g.images.get(src).and_then(|e| e.decode_rgba().ok()))?;
+        for px in img.pixels.chunks_exact_mut(4) {
+            if px[3] == 0 {
+                continue;
+            }
+            if let Some((_, to)) = swaps.iter().find(|(from, _)| px[..3] == from[..]) {
+                px[..3].copy_from_slice(to);
+            }
+        }
+        let t = Texture2D::from_rgba8(img.width as u16, img.height as u16, &img.pixels);
+        t.set_filter(FilterMode::Nearest);
         let sprite = Sprite { src: Rect::new(0.0, 0.0, img.width as f32, img.height as f32), tex: t };
         self.bytes += img.pixels.len();
         self.map.insert(handle, (Some(sprite.clone()), img.pixels.len(), clock, None));
@@ -1666,7 +1740,7 @@ impl Viewer {
     fn item_bounds(&self, item: &SceneItem) -> Rect {
         match &item.visual {
             Visual::Widget(w) => Rect::new(item.x, item.y, w.w, w.h),
-            Visual::Image { handle } => match self.rt.game.images.get(*handle) {
+            Visual::Image { handle } => match self.rt.game.images.get(self.rt.recolor_source(*handle).map_or(*handle, |(src, _)| src)) {
                 Some(e) => {
                     let (sx, sy) = (item.scale.0.abs(), item.scale.1.abs());
                     Rect::new(
@@ -1706,7 +1780,11 @@ impl Viewer {
         let size = vec2(b.w, b.h) * xf.scale;
         match &item.visual {
             Visual::Image { handle } => {
-                if let Some(sp) = self.textures.get(&self.rt.game, *handle) {
+                let sprite = match self.rt.recolor_source(*handle) {
+                    Some((src, swaps)) => self.textures.get_recolored(&self.rt.game, *handle, src, &swaps),
+                    None => self.textures.get(&self.rt.game, *handle),
+                };
+                if let Some(sp) = sprite {
                     let (sx, sy) = item.scale;
                     let params = DrawTextureParams {
                         dest_size: Some(size),
@@ -1717,6 +1795,24 @@ impl Viewer {
                         pivot: Some(xf.pt(item.x, item.y)),
                         ..Default::default()
                     };
+                    use crate::runtime::instance::{INK_FX_FLAG, INK_FX_FLIPX, INK_FX_GLITCH};
+                    let t = self.rt.tick;
+                    match item.ink_effect {
+                        INK_FX_FLIPX => {
+                            let params = DrawTextureParams { flip_x: !params.flip_x, ..params };
+                            draw_texture_ex(&sp.tex, p.x, p.y, rgba(item.tint), params);
+                            return;
+                        }
+                        INK_FX_GLITCH => {
+                            draw_glitch(&sp, p, size, item.tint, t, xf.scale);
+                            return;
+                        }
+                        INK_FX_FLAG => {
+                            draw_flag(&sp, p, size, item.tint, t, xf.scale);
+                            return;
+                        }
+                        _ => {}
+                    }
                     let material = self.inks.for_effect(item.ink_effect);
                     if let Some(m) = material {
                         gl_use_material(m);

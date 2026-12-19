@@ -173,6 +173,9 @@ struct GlobalObjectState {
 /// Sound handles at or above this are sound files played by path.
 pub const FILE_SOUND_BASE: u32 = 0x4000_0000;
 
+/// Handles of recoloured images start here (far above any image bank handle).
+pub const RECOLOR_BASE: u32 = 0x4000_0000;
+
 pub struct Runtime {
     pub game: GameData,
     pub frame_index: usize,
@@ -211,6 +214,9 @@ pub struct Runtime {
     pub cursor_visible: bool,
     /// Set when the game asked to quit.
     pub finished: bool,
+    /// Recoloured images ("replace colour"): synthetic handle - RECOLOR_BASE -> (the
+    /// image, its colour swaps). Made when first drawn, kept for the session.
+    recolored: std::cell::RefCell<Vec<(u32, Vec<([u8; 3], [u8; 3])>)>>,
     /// Sound playback model; its queued commands are executed by the audio backend.
     pub audio: audio::AudioState,
     pub input_mouse: (f64, f64),
@@ -226,6 +232,8 @@ pub struct Runtime {
     pmo: HashMap<u16, pmo::Pmo>,
     /// The Platform Movement object whose collision test is running.
     pmo_testing: Option<u16>,
+    /// The test running is the jump-through platform test (condition -82).
+    pmo_platform_test: bool,
     /// Named timer events ("after N ms, signal NAME"): lower-cased name, frame time it
     /// fires at, and how many more times it repeats.
     named_timers: Vec<(String, f64, f64, i32)>,
@@ -364,6 +372,7 @@ impl Runtime {
             background_color: [0, 0, 0, 255],
             cursor_visible: true,
             finished: false,
+            recolored: Default::default(),
             audio: audio::AudioState::default(),
             input_mouse: (0.0, 0.0),
             mouse_was_down: false,
@@ -374,6 +383,7 @@ impl Runtime {
             platformers: HashSet::default(),
             pmo: HashMap::default(),
             pmo_testing: None,
+            pmo_platform_test: false,
             named_timers: Vec::new(),
             timers_fired: HashSet::default(),
             unimplemented: RefCell::new(BTreeMap::new()),
@@ -542,10 +552,20 @@ impl Runtime {
             .collect();
         // Entries with a parent are templates kept for "create object" actions, not
         // objects placed in the frame: they don't exist until an event creates them.
+        // Objects with "Create at start" unchecked (object flag 0x20000) are only templates
+        // in the editor too: a placed copy waits for an event to create it.
+        const DONT_CREATE_AT_START: u32 = 0x20000;
+        let game = &self.game;
         let placed: Vec<_> = frame
             .instances
             .iter()
             .filter(|i| i.parent_type == 0)
+            .filter(|i| {
+                !matches!(
+                    game.object(i.object_info).map(|o| &o.props),
+                    Some(ObjectProperties::Common(c)) if c.flags & DONT_CREATE_AT_START != 0
+                )
+            })
             .map(|i| {
                 (
                     i.object_info,
@@ -1087,6 +1107,9 @@ impl Runtime {
         let bytes = self.files.read_asset(path)?;
         let ms = crate::audio::estimate_duration_ms(&bytes).unwrap_or(1000.0);
         let handle = FILE_SOUND_BASE + self.file_sounds.len() as u32;
+        if let Some(r) = crate::audio::sample_rate_hz(&bytes) {
+            self.audio.rates.insert(handle, r as f64);
+        }
         self.file_sounds.push((path.to_string(), bytes.into()));
         self.audio.durations.insert(handle, ms);
         Some(handle)
@@ -1108,15 +1131,14 @@ impl Runtime {
         if self.game.sounds.get(handle).is_none() {
             return;
         }
-        if !self.audio.durations.contains_key(&handle) {
-            let ms = self
-                .game
-                .sounds
-                .get(handle)
-                .and_then(|s| s.data().ok())
-                .and_then(|d| crate::audio::estimate_duration_ms(&d))
-                .unwrap_or(1000.0);
-            self.audio.durations.insert(handle, ms);
+        if !self.audio.durations.contains_key(&handle) || !self.audio.rates.contains_key(&handle) {
+            let data = self.game.sounds.get(handle).and_then(|s| s.data().ok());
+            if !self.audio.durations.contains_key(&handle) {
+                let ms = data.as_deref().and_then(crate::audio::estimate_duration_ms).unwrap_or(1000.0);
+                self.audio.durations.insert(handle, ms);
+            }
+            let rate = data.as_deref().and_then(crate::audio::sample_rate_hz).unwrap_or(0);
+            self.audio.rates.insert(handle, rate as f64);
         }
         self.audio.play(handle, channel, loops);
     }
@@ -1543,6 +1565,25 @@ impl Runtime {
         })
     }
 
+    /// The handle drawing image `h` with colour swaps `swaps` ("replace colour").
+    pub fn recolored_handle(&self, h: u32, swaps: &[([u8; 3], [u8; 3])]) -> u32 {
+        let mut list = self.recolored.borrow_mut();
+        let i = match list.iter().position(|(src, sw)| *src == h && sw == swaps) {
+            Some(i) => i,
+            None => {
+                list.push((h, swaps.to_vec()));
+                list.len() - 1
+            }
+        };
+        RECOLOR_BASE + i as u32
+    }
+
+    /// A recoloured image's source image and swaps (None for ordinary handles).
+    pub fn recolor_source(&self, handle: u32) -> Option<(u32, Vec<([u8; 3], [u8; 3])>)> {
+        let i = handle.checked_sub(RECOLOR_BASE)? as usize;
+        self.recolored.borrow().get(i).cloned()
+    }
+
     /// Everything to draw this frame, in back-to-front order.
     pub fn draw_items(&self) -> Vec<SceneItem> {
         let last_layer = self.frame().layers.len().saturating_sub(1);
@@ -1560,6 +1601,7 @@ impl Runtime {
                 }
                 (Visual::Image { .. }, ObjectKind::Active) if !inst.pasted => {
                     match inst.current_image(obj) {
+                        Some(h) if !inst.recolor.is_empty() => Visual::Image { handle: self.recolored_handle(h, &inst.recolor) },
                         Some(h) => Visual::Image { handle: h },
                         None => continue,
                     }

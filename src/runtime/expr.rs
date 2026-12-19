@@ -269,7 +269,25 @@ impl<'a> Eval<'a> {
             -5 => Value::Int(rt.instances.iter().filter(|i| !i.destroyed).count() as i32),
             -2 => {
                 let a0 = f(0).max(0.0) as usize;
+                // Expressions 1, 4, 6, 8 and 10 name a sample; the odd ones after 4 a channel.
+                let named = || {
+                    let name = s(0);
+                    rt.game.sounds.sounds.iter().find(|x| x.name.eq_ignore_ascii_case(name.trim())).map(|x| x.handle)
+                };
                 match t.num {
+                    1 => Value::Int(named().map_or(0.0, |h| {
+                        rt.audio.sample_volume.get(&h).copied().unwrap_or(100.0)
+                    }) as i32),
+                    4 => Value::Int(named().map_or(0.0, |h| rt.audio.sample_pan.get(&h).copied().unwrap_or(0.0)) as i32),
+                    6 => Value::Int(named().map_or(0.0, |h| rt.audio.position_ms(h)) as i32),
+                    // A sample's length, also before it has played.
+                    8 => Value::Int(named().and_then(|h| {
+                        rt.audio.durations.get(&h).copied().or_else(|| {
+                            rt.game.sounds.get(h).and_then(|x| x.data().ok()).and_then(|d| crate::audio::estimate_duration_ms(&d))
+                        })
+                    }).unwrap_or(0.0) as i32),
+                    10 => Value::Int(named().map_or(0.0, |h| rt.audio.frequency(|x, _| x == h)) as i32),
+                    11 => Value::Int(rt.audio.frequency(|_, c| c == Some(a0)) as i32),
                     0 => Value::Int(rt.audio.main_volume as i32),
                     3 => Value::Int(rt.audio.main_pan as i32),
                     5 => Value::Int(rt.audio.channel_pan[a0.min(super::audio::CHANNELS)] as i32),
@@ -336,6 +354,15 @@ impl<'a> Eval<'a> {
                     Value::Float(rt.layer_fx(n).offset[0] as f64)
                 };
             }
+            // Text Blitter: its text.
+            if t.num == 80 && label.eq_ignore_ascii_case("ext:txtblt") {
+                return rt.pick(oi, self.sel, self.cur).map_or(Value::Str(String::new()), |i| Value::Str(rt.instances[i].text.clone()));
+            }
+            if label.eq_ignore_ascii_case("ext:platform") {
+                if let Some(v) = rt.pmo_expression(oi, t.num) {
+                    return Value::Float(v);
+                }
+            }
             if label.eq_ignore_ascii_case("ext:kcmouse") && matches!(t.num, 80 | 81) {
                 let (mx, my) = rt.input_mouse;
                 let (sx, sy) = rt.scroll;
@@ -378,6 +405,8 @@ impl<'a> Eval<'a> {
             (_, 16) => inst.value(index()),
             (_, 17) => Value::Int(((255 - inst.tint[3] as i32) * 128 / 255).clamp(0, 128)),
             (_, 19) => Value::Str(inst.string(index())),
+            // The movement in use (0 = the first, as "select movement" counts them).
+            (_, 18) => Value::Int(inst.movement.index as i32),
             (_, 23) => Value::Int(inst.layer as i32 + 1),
             // Action point of the current image, in frame coordinates.
             (_, 25) | (_, 26) => {
@@ -415,6 +444,11 @@ impl<'a> Eval<'a> {
                     _ => String::new(),
                 })
             }
+            // How many paragraphs a String object has (games pick one at random with it).
+            (ObjectKind::Text, 84) => Value::Int(match rt.game.object(oi).map(|o| &o.props) {
+                Some(crate::ctf_loader::ObjectProperties::Common(c)) => c.text.as_ref().map_or(0, |t| t.paragraphs.len() as i32),
+                _ => 0,
+            }),
             (_, 41) => Value::Int(b().3 as i32),
             (ObjectKind::Active, 81) => Value::Float(inst.scale_x),
             (ObjectKind::Active, 82) => Value::Float(inst.scale_y),

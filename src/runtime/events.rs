@@ -728,19 +728,25 @@ impl Runtime {
             if !stack.last().copied().unwrap_or(true) {
                 continue;
             }
-            if group.conditions.iter().any(|c| c.object_info == oi && c.object_type >= 32 && c.num == -81) {
+            let test = if self.pmo_platform_test { -82 } else { -81 };
+            if group.conditions.iter().any(|c| c.object_info == oi && c.object_type >= 32 && c.num == test) {
                 self.run_group(gi, group, input);
             }
         }
     }
 
-    /// Platform Movement object conditions: -81 obstacle test (true only while testing),
-    /// -83 on the ground, -84 jumping, -85 falling, -87 moving.
+    /// Platform Movement object conditions: -81 obstacle test and -82 jump-through
+    /// platform test (true only while testing), -83 on the ground, -84 jumping, -85
+    /// falling, -86 paused, -87 moving.
     fn pmo_condition(&mut self, c: &Ace, neg: bool) -> Option<bool> {
         let oi = c.object_info;
         let p = self.pmo(oi);
         let r = match c.num {
             -81 => return Some(self.pmo_testing == Some(oi)),
+            // Jump-through platforms block only while falling onto them, so the
+            // test runs with the obstacle test when the object is not rising.
+            -82 => return Some(self.pmo_testing == Some(oi) && self.pmo_platform_test),
+            -86 => p.paused,
             -83 => p.on_ground,
             -84 => p.jumping(),
             -85 => p.falling(),
@@ -750,21 +756,46 @@ impl Runtime {
         Some(r != neg)
     }
 
-    /// Platform Movement object actions (see `pmo.rs`).
+    /// Platform Movement object actions (see `pmo.rs`): 80 / 81 set obstacle / platform
+    /// overlap, 82 set the object, 83 / 84 / 85 right / left / jump, 86 / 87 set X / Y
+    /// velocity, 88-95 set the settings in their stored order (max X velocity, X
+    /// acceleration, X deceleration, gravity, jump strength, max Y velocity, jump hold
+    /// height, step up), 96 jump hold, 97 / 98 pause / unpause, 99 slope correction,
+    /// 100 / 101 set the added X / Y velocity. (Inferred: a game restores max Y velocity
+    /// to its stored value with 93 and raises jump hold height by one with 94.)
     fn pmo_action(&mut self, a: &Ace, sel: &Sel, cur: Option<(u16, usize)>) -> bool {
         let oi = a.object_info;
-        let v = matches!(a.num, 88..=96).then(|| self.eval_param(a, 0, sel, cur).as_f64());
+        let v = matches!(a.num, 86..=95 | 99..=101).then(|| self.eval_param(a, 0, sel, cur).as_f64());
         let target = if a.num == 82 { Self::param_object(a, 0) } else { None };
         let p = self.pmo(oi);
+        let v = v.unwrap_or(0.0);
+        let n = v.max(0.0) as u32;
         match a.num {
             80 => p.overlap = true,
+            81 => p.platform_overlap = true,
             82 => p.target = target.or(p.target),
             83 => p.right = true,
             84 => p.left = true,
             85 => p.jump_pressed = true,
-            88 => p.max_vx = v.unwrap_or(p.max_vx),
+            86 => p.vx = v,
+            87 => p.vy = v,
+            88 => p.max_vx = v,
+            89 => p.accel = v,
+            90 => p.decel = v,
+            91 => p.gravity = v,
+            92 => p.jump = v,
+            93 => p.max_vy = v,
+            94 => p.jump_hold = n,
+            95 => p.step_up = n,
+            96 => {
+                p.hold_by_action = true;
+                p.hold_now = true;
+            }
             97 => p.paused = true,
             98 => p.paused = false,
+            99 => p.slope = n,
+            100 => p.add_vx = v,
+            101 => p.add_vy = v,
             _ => return false,
         }
         true
@@ -1929,8 +1960,18 @@ impl Runtime {
             }
             3 => self.audio.stop_music(),
             9 | 10 => self.audio.pause_music(n == 9),
-            // Playback frequency is not supported.
-            32 | 33 => {}
+            // Set the frequency (Hz) of what plays on a channel (32) or of a sample (33).
+            32 => {
+                let ch = int(self, 0).max(0) as usize;
+                let hz = self.eval_param(a, 1, sel, None).as_f64();
+                self.audio.set_frequency(|_, c| c == Some(ch), hz);
+            }
+            33 => {
+                if let Some(h) = sample {
+                    let hz = self.eval_param(a, 1, sel, None).as_f64();
+                    self.audio.set_frequency(|s, _| s == h, hz);
+                }
+            }
             16 => {
                 let ch = int(self, 0).max(0) as usize;
                 let ms = self.eval_param(a, 1, sel, None).as_f64();
@@ -2040,6 +2081,11 @@ impl Runtime {
             if label.eq_ignore_ascii_case("ext:select") {
                 return;
             }
+            // Crasher: "crashes" the game on purpose (a scare); it closes.
+            if label.eq_ignore_ascii_case("ext:crasher") && a.num == 80 {
+                self.finished = true;
+                return;
+            }
             if label.eq_ignore_ascii_case("ext:platform") && self.pmo_action(a, sel, cur) {
                 return;
             }
@@ -2090,10 +2136,19 @@ impl Runtime {
                 }
                 return;
             }
-            // Text Blitter: set the text.
-            if a.num == 80 && self.instances[idx].blit.is_some() {
-                self.instances[idx].text = self.eval_param(a, 0, sel, cur).as_string();
-                return;
+            // Text Blitter: set the text (80). 105 and 111 take no parameters and come right
+            // before or after a text change (a clear / redraw: the text is drawn each frame
+            // anyway). 130-132 are layout settings games set to all 0 or all 2 together; their
+            // meaning isn't known, so they don't change the layout.
+            if self.instances[idx].blit.is_some() {
+                match a.num {
+                    80 => {
+                        self.instances[idx].text = self.eval_param(a, 0, sel, cur).as_string();
+                        return;
+                    }
+                    105 | 111 | 130..=132 => return,
+                    _ => {}
+                }
             }
             if (a.num == 104 || a.num == 108) && self.instances[idx].widget.as_ref().is_some_and(|w| w.kind == super::widgets::WidgetKind::Edit) {
                 if a.num == 104 {
@@ -2385,27 +2440,31 @@ impl Runtime {
                 let max = self.frame().layers.len().saturating_sub(1);
                 self.instances[idx].layer = l.min(max);
             }
-            // Set effect by name: Fusion's built-in effects; shader files (.fx) aren't run.
+            // Set effect by name: Fusion's built-in effects, and a few common shader files
+            // (.fx) drawn natively (mirror, glitch, waving flag); other shaders aren't run.
             // Older games use 63 without parameters (on an enemy whose health ran out);
             // what it did there is unknown, so it does nothing, as before set-effect support.
             (_, 63) if a.params.is_empty() => {}
             (_, 63) => {
                 let name = self.eval_param(a, 0, sel, cur).as_string();
-                let effect = match name.trim().to_ascii_lowercase().as_str() {
-                    "" | "none" | "blend" => Some(0),
-                    "semi-transparent" => Some(1),
-                    "inverted" | "invert" => Some(2),
-                    "xor" => Some(3),
-                    "and" => Some(4),
-                    "or" => Some(5),
-                    "add" => Some(9),
-                    "mono" | "monochrome" => Some(10),
-                    "subtract" | "sub" => Some(11),
-                    _ => None,
-                };
+                let effect = super::instance::effect_by_name(&name);
                 match effect {
                     Some(e) => self.instances[idx].ink_effect = e,
                     None => self.note_unimplemented(format!("effect {name}"), ()),
+                }
+            }
+            // Replace colour (from, to): recolours the object's images where they're drawn.
+            (ObjectKind::Active, 84) => {
+                let col = |k: usize| match a.params.get(k).map(|p| &p.value) {
+                    Some(Param::Colour(c)) => Some([c[0], c[1], c[2]]),
+                    _ => None,
+                };
+                if let (Some(from), Some(to)) = (col(0), col(1)) {
+                    let r = &mut self.instances[idx].recolor;
+                    if from != to && r.last() != Some(&(from, to)) {
+                        r.retain(|(f, _)| *f != from);
+                        r.push((from, to));
+                    }
                 }
             }
             // Shader parameters (only for .fx effects): kept, so games can read them back.
@@ -2594,6 +2653,9 @@ impl Runtime {
             -82 => self.mouse_released && first(self, sel),
             // A new touch.
             -83 => input.clicked[0] || input.double_clicked[0],
+            // Any touch ended (no parameter; inferred: a game cancels a prompt with it when
+            // the press ends away from its button).
+            -84 => self.mouse_released,
             // Touch N is active.
             -86 => held && first(self, sel),
             // A new touch on an object.

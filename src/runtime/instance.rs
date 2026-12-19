@@ -30,6 +30,32 @@ pub struct AnimState {
     pub done: bool,
 }
 
+/// Shader effects (.fx) KlikCore draws natively, as ink effect codes above Fusion's own.
+pub const INK_FX_FLIPX: u16 = 0x100;
+pub const INK_FX_GLITCH: u16 = 0x101;
+pub const INK_FX_FLAG: u16 = 0x102;
+
+/// An effect set by name ("FlipX.fx"): Fusion's built-in inks, then the shaders drawn natively.
+pub fn effect_by_name(name: &str) -> Option<u16> {
+    let n = name.trim().to_ascii_lowercase();
+    let n = n.strip_suffix(".fx").unwrap_or(&n);
+    Some(match n {
+        "" | "none" | "blend" => 0,
+        "semi-transparent" => 1,
+        "inverted" | "invert" => 2,
+        "xor" => 3,
+        "and" => 4,
+        "or" => 5,
+        "add" => 9,
+        "mono" | "monochrome" => 10,
+        "subtract" | "sub" => 11,
+        "flipx" | "flip x" | "mirror" => INK_FX_FLIPX,
+        "newglitch" | "glitch" => INK_FX_GLITCH,
+        "cs_flag" | "flag" => INK_FX_FLAG,
+        _ => return None,
+    })
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MoveState {
     pub index: usize,
@@ -73,6 +99,8 @@ pub struct Instance {
     pub flash: Option<(f64, f64)>,
     /// Shader parameters set by name (shaders aren't run, but games read them back).
     pub shader_params: Vec<(String, Value)>,
+    /// "Replace colour" swaps (from RGB -> to RGB, in order) applied to its images when drawn.
+    pub recolor: Vec<([u8; 3], [u8; 3])>,
     /// Placement order: the frame's instance handle for objects placed in the editor, after
     /// those (0x10000 and up) in creation order for objects created while playing.
     pub placement: u32,
@@ -182,6 +210,7 @@ impl Instance {
             visible: true,
             flash: None,
             shader_params: Vec::new(),
+            recolor: Vec::new(),
             placement: 0x10000 + id,
             background: false,
             destroyed: false,

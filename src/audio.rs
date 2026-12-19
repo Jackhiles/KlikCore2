@@ -34,6 +34,7 @@ pub struct Stream {
     decoder: Box<dyn symphonia::core::codecs::Decoder>,
     track_id: u32,
     duration_ms: Option<f64>,
+    sample_rate: Option<u32>,
 }
 
 impl Stream {
@@ -52,6 +53,7 @@ impl Stream {
         let format = probed.format;
         let track = format.default_track().ok_or_else(|| anyhow!("no audio track"))?;
         let params = &track.codec_params;
+        let sample_rate = params.sample_rate;
         let duration_ms = match (params.n_frames, params.sample_rate) {
             (Some(n), Some(r)) if r > 0 && n > 0 => Some(n as f64 / r as f64 * 1000.0),
             _ => None,
@@ -59,7 +61,12 @@ impl Stream {
         let decoder = symphonia::default::get_codecs()
             .make(params, &DecoderOptions::default())
             .context("unsupported codec")?;
-        Ok(Self { track_id: track.id, format, decoder, duration_ms })
+        Ok(Self { track_id: track.id, format, decoder, duration_ms, sample_rate })
+    }
+
+    /// The file's own sample rate in Hz, when its headers state one.
+    pub fn sample_rate(&self) -> Option<u32> {
+        self.sample_rate
     }
 
     /// Exact length from the file's headers, when it states one.
@@ -193,6 +200,22 @@ pub fn wav_from_stereo(samples: &[i16]) -> Vec<u8> {
 }
 
 /// Cheap duration estimate from headers alone (used when nothing decodes the sound).
+/// A sound file's own sample rate in Hz (what Fusion reports as its frequency).
+pub fn sample_rate_hz(bytes: &[u8]) -> Option<u32> {
+    if bytes.starts_with(b"RIFF") {
+        let mut pos = 12;
+        while pos + 8 <= bytes.len() {
+            let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+            if &bytes[pos..pos + 4] == b"fmt " {
+                return bytes.get(pos + 12..pos + 16).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+            }
+            pos += 8 + size + (size & 1);
+        }
+        return None;
+    }
+    Stream::open(bytes.to_vec().into()).ok()?.sample_rate()
+}
+
 pub fn estimate_duration_ms(bytes: &[u8]) -> Option<f64> {
     if bytes.starts_with(b"RIFF") {
         // Walk the chunks for fmt (byte rate) and data (size).

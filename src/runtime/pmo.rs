@@ -37,6 +37,16 @@ pub(crate) struct Pmo {
     pub paused: bool,
     /// Set by "set obstacle overlap" during a collision test.
     pub overlap: bool,
+    /// "Set platform overlap" during a jump-through platform test.
+    pub platform_overlap: bool,
+    /// Extra velocity added on top of the walking / falling speed (knockback, conveyors):
+    /// kept until set again.
+    pub add_vx: f64,
+    pub add_vy: f64,
+    /// The game holds its jumps itself with the "jump hold" action: once it has used it,
+    /// a jump only keeps rising on the ticks it asks to.
+    pub hold_by_action: bool,
+    pub hold_now: bool,
 }
 
 impl Pmo {
@@ -101,7 +111,7 @@ impl Pmo {
         // The first ticks of a jump go up at full speed ("jump hold"): games have no
         // separate "jump held" action, and their obstacles (40 pixels for a 40-pixel
         // character) need the height.
-        if self.vy < 0.0 && self.hold_left > 0 {
+        if self.vy < 0.0 && self.hold_left > 0 && (!self.hold_by_action || self.hold_now) {
             self.hold_left -= 1;
             return;
         }
@@ -133,6 +143,32 @@ impl Runtime {
         self.pmo(oi).overlap
     }
 
+    /// Is the moved object on a jump-through platform here (its platform-test events)?
+    fn pmo_on_platform(&mut self, oi: u16, input: &Input) -> bool {
+        self.pmo(oi).platform_overlap = false;
+        self.pmo_testing = Some(oi);
+        self.pmo_platform_test = true;
+        self.run_pmo_tests(oi, input);
+        self.pmo_platform_test = false;
+        self.pmo_testing = None;
+        self.pmo(oi).platform_overlap
+    }
+
+    /// Blocked going down one pixel: by an obstacle, or by landing on a jump-through
+    /// platform (overlapping one now but not one pixel higher).
+    fn pmo_blocked_down(&mut self, oi: u16, idx: usize, input: &Input) -> bool {
+        if self.pmo_blocked(oi, input) {
+            return true;
+        }
+        if !self.pmo_on_platform(oi, input) {
+            return false;
+        }
+        self.instances[idx].y -= 1.0;
+        let above = self.pmo_on_platform(oi, input);
+        self.instances[idx].y += 1.0;
+        !above
+    }
+
     /// Move every Platform Movement object's object for this tick.
     pub(crate) fn update_pmo(&mut self, input: &Input) {
         let mut ois: Vec<u16> = self.pmo.keys().copied().collect();
@@ -156,8 +192,12 @@ impl Runtime {
                 let p = self.pmo(oi);
                 (p.vx, p.vy, p.rem)
             };
-            let fx = vx / 100.0 + rem.0;
-            let fy = vy / 100.0 + rem.1;
+            let (ax, ay) = {
+                let p = self.pmo(oi);
+                (p.add_vx, p.add_vy)
+            };
+            let fx = (vx + ax) / 100.0 + rem.0;
+            let fy = (vy + ay) / 100.0 + rem.1;
             let (sx, sy) = (fx.trunc() as i64, fy.trunc() as i64);
             self.pmo(oi).rem = (fx - sx as f64, fy - sy as f64);
             let (step_up, slope) = {
@@ -197,7 +237,7 @@ impl Runtime {
                 let mut down = 0;
                 while down < slope {
                     self.instances[idx].y += 1.0;
-                    if self.pmo_blocked(oi, input) {
+                    if self.pmo_blocked_down(oi, idx, input) {
                         self.instances[idx].y -= 1.0;
                         break;
                     }
@@ -212,7 +252,8 @@ impl Runtime {
             let dir = sy.signum() as f64;
             for _ in 0..sy.abs() {
                 self.instances[idx].y += dir;
-                if self.pmo_blocked(oi, input) {
+                let blocked = if dir > 0.0 { self.pmo_blocked_down(oi, idx, input) } else { self.pmo_blocked(oi, input) };
+                if blocked {
                     self.instances[idx].y -= dir;
                     let p = self.pmo(oi);
                     p.vy = 0.0;
@@ -222,7 +263,7 @@ impl Runtime {
             }
             // On the ground if one pixel down is blocked.
             self.instances[idx].y += 1.0;
-            let ground = self.pmo_blocked(oi, input);
+            let ground = self.pmo_blocked_down(oi, idx, input);
             self.instances[idx].y -= 1.0;
             let p = self.pmo(oi);
             p.on_ground = ground && p.vy >= 0.0;
@@ -233,7 +274,43 @@ impl Runtime {
             p.right = false;
             p.left = false;
             p.jump_pressed = false;
+            p.hold_now = false;
         }
+    }
+
+    /// Platform Movement object expressions: 80 / 81 X / Y velocity, 82-90 the settings in
+    /// the order they are stored (max X velocity, X acceleration, X deceleration, gravity,
+    /// jump strength, max Y velocity, jump hold height, step up, slope correction),
+    /// 91 / 92 the added X / Y velocity.
+    pub(crate) fn pmo_expression(&self, oi: u16, num: i16) -> Option<f64> {
+        let made;
+        let p = match self.pmo.get(&oi) {
+            Some(p) => p,
+            None => {
+                let data = match self.game.object(oi).map(|o| &o.props) {
+                    Some(crate::ctf_loader::ObjectProperties::Common(c)) => c.extension_data.as_deref(),
+                    _ => None,
+                };
+                made = Pmo::from_data(data);
+                &made
+            }
+        };
+        Some(match num {
+            80 => p.vx,
+            81 => p.vy,
+            82 => p.max_vx,
+            83 => p.accel,
+            84 => p.decel,
+            85 => p.gravity,
+            86 => p.jump,
+            87 => p.max_vy,
+            88 => p.jump_hold as f64,
+            89 => p.step_up as f64,
+            90 => p.slope as f64,
+            91 => p.add_vx,
+            92 => p.add_vy,
+            _ => return None,
+        })
     }
 }
 

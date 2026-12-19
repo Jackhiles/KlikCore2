@@ -25,6 +25,10 @@ struct Voice {
     pos: usize,
     volume: f32,
     pan: f32,
+    /// Playback rate (a frequency change): source frames per output frame, and the
+    /// fraction of a frame carried between steps.
+    speed: f32,
+    frac: f32,
 }
 
 #[derive(Default)]
@@ -61,13 +65,24 @@ impl Mix {
                 if v.pos >= v.buf.len() {
                     match v.rx.try_recv() {
                         Ok(b) => {
+                            // At a faster rate the read position can run past the block.
+                            v.pos -= v.buf.len();
                             v.buf = b;
-                            v.pos = 0;
                             continue;
                         }
                         Err(TryRecvError::Empty) => return true, // decoder is behind; catch up next time
                         Err(TryRecvError::Disconnected) => return false, // finished
                     }
+                }
+                if v.speed != 1.0 {
+                    // One frame at a time, stepping `speed` source frames.
+                    out[i * 2] += v.buf[v.pos] * gl;
+                    out[i * 2 + 1] += v.buf[v.pos + 1] * gr;
+                    let step = v.frac + v.speed;
+                    v.frac = step.fract();
+                    v.pos += step as usize * 2;
+                    i += 1;
+                    continue;
                 }
                 let n = ((v.buf.len() - v.pos) / 2).min(frames - i);
                 for k in 0..n {
@@ -351,14 +366,15 @@ impl AudioOut {
         }
     }
 
-    fn play(&mut self, rt: &Runtime, handle: u32, looped: bool, volume: f32, pan: f32, start_ms: f64) {
+    #[allow(clippy::too_many_arguments)]
+    fn play(&mut self, rt: &Runtime, handle: u32, looped: bool, volume: f32, pan: f32, start_ms: f64, speed: f32) {
         self.with_mix(|m| m.voices.retain(|v| v.handle != handle));
         if self.failed.contains(&handle) {
             return;
         }
         if let Some(bytes) = rt.file_sound(handle) {
             let (out, rx) = sync_channel(AHEAD);
-            self.with_mix(|m| m.voices.push(Voice { handle, rx, buf: Vec::new(), pos: 0, volume, pan }));
+            self.with_mix(|m| m.voices.push(Voice { handle, rx, buf: Vec::new(), pos: 0, volume, pan, speed, frac: 0.0 }));
             let (report, rate) = (self.tx.clone(), self.rate);
             std::thread::spawn(move || feed(handle, bytes, rate, start_ms, looped, out, report));
             return;
@@ -366,7 +382,7 @@ impl AudioOut {
         let Some(entry) = rt.game.sounds.get(handle).cloned() else { return };
         let replacement = self.mods.sound(handle);
         let (out, rx) = sync_channel(AHEAD);
-        self.with_mix(|m| m.voices.push(Voice { handle, rx, buf: Vec::new(), pos: 0, volume, pan }));
+        self.with_mix(|m| m.voices.push(Voice { handle, rx, buf: Vec::new(), pos: 0, volume, pan, speed, frac: 0.0 }));
         let (report, rate) = (self.tx.clone(), self.rate);
         std::thread::spawn(move || {
             let bytes = match replacement.map(Ok).unwrap_or_else(|| entry.data()) {
@@ -388,7 +404,14 @@ impl AudioOut {
         }
         for cmd in commands {
             match cmd {
-                AudioCommand::Play { handle, looped, volume, pan, start_ms } => self.play(rt, handle, looped, volume, pan, start_ms),
+                AudioCommand::Play { handle, looped, volume, pan, start_ms, speed } => {
+                    self.play(rt, handle, looped, volume, pan, start_ms, speed)
+                }
+                AudioCommand::SetSpeed { handle, speed } => self.with_mix(|m| {
+                    for v in m.voices.iter_mut().filter(|v| v.handle == handle) {
+                        v.speed = speed;
+                    }
+                }),
                 AudioCommand::Stop { handle } => self.with_mix(|m| m.voices.retain(|v| v.handle != handle)),
                 AudioCommand::StopAll => self.with_mix(|m| m.voices.clear()),
                 AudioCommand::SetVolume { handle, volume } => self.with_mix(|m| {
