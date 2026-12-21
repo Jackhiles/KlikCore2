@@ -237,7 +237,7 @@ impl Runtime {
 
     /// Filter `oi`'s candidates by `pred` (inverted when `neg`), store the selection and
     /// report whether any instance remains.
-    fn filter(
+    pub(super) fn filter(
         &self,
         oi: u16,
         sel: &mut Sel,
@@ -704,6 +704,25 @@ impl Runtime {
         }
     }
 
+    /// Events that start with condition `num` of object `oi`, in groups that are on.
+    pub(super) fn events_raised_by(&self, oi: u16, num: i16) -> Vec<usize> {
+        let ix = self.loop_events_index();
+        let serves = |c: &Ace| {
+            c.num == num
+                && c.object_type >= 32
+                && (c.object_info == oi || c.object_info & 0x8000 != 0 && self.qualifiers.get(&(c.object_info & 0x7fff)).is_some_and(|m| m.contains(&oi)))
+        };
+        let groups = self.events.groups.iter().enumerate();
+        groups
+            .filter(|(gi, g)| {
+                matches!(ix.info[*gi], GroupInfo::Event { child: false, .. })
+                    && g.conditions.iter().any(serves)
+                    && ix.parents[*gi].iter().all(|&id| self.group_enabled(id))
+            })
+            .map(|(gi, _)| gi)
+            .collect()
+    }
+
     /// Run (now) the events of Platform Movement object `oi` that test for obstacles,
     /// skipping those in disabled groups.
     pub(super) fn run_pmo_tests(&mut self, oi: u16, input: &Input) {
@@ -876,7 +895,7 @@ impl Runtime {
         true
     }
 
-    fn run_group(&mut self, gi: usize, group: &EventGroup, input: &Input) {
+    pub(super) fn run_group(&mut self, gi: usize, group: &EventGroup, input: &Input) {
         // Debug: KLIKCORE_TRACE=<event number> prints each condition's result.
         let trace = trace_event() == Some(gi);
         // OR conditions split the event into blocks; the first block that holds wins.
@@ -1399,6 +1418,9 @@ impl Runtime {
         neg: bool,
     ) -> bool {
         let oi = c.object_info;
+        if let Some(r) = self.plugin_condition(c, sel, neg) {
+            return r;
+        }
         if c.object_type >= 32 && c.num <= -81 && self.is_widget_oi(oi) {
             let idx = (-(c.num as i32) - 81) as usize;
             return self.filter(oi, sel, neg, |rt, _, i| {
@@ -1736,6 +1758,10 @@ impl Runtime {
                 if !self.instances[idx].destroyed {
                     self.object_action(a, idx, sel);
                 }
+            }
+            // Events a plugin raised meanwhile run now, within the action.
+            if a.object_type >= 32 && a.num >= 80 {
+                self.run_raised(input);
             }
             return;
         }
@@ -2123,6 +2149,9 @@ impl Runtime {
         let oi = self.instances[idx].oi;
         let cur = Some((a.object_info, idx));
         let kind = self.instances[idx].kind;
+        if self.plugin_action(a, idx, sel).is_some() {
+            return;
+        }
         if a.num >= 80 && matches!(self.instances[idx].visual, Visual::Effect { .. }) {
             // Perspective object (names from the plugin's own menus): 80 zoom; the effect: 81
             // panorama, 82 perspective, 83 sine wave, 96 sine offset (84 custom and 97 custom

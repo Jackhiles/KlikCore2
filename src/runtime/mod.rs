@@ -12,6 +12,8 @@ pub mod files;
 pub mod save_sync;
 pub mod input;
 pub mod pmo;
+pub mod plugin;
+pub mod plugin_events;
 pub mod eventlog;
 pub mod instance;
 pub mod scenario;
@@ -277,6 +279,13 @@ pub struct Runtime {
     /// Native extension state per object (two Ini objects keep separate files).
     exts: HashMap<u16, Box<dyn ext::Extension>>,
     ext_shared: ext::Shared,
+    /// The game's own plugin files, run for objects KlikCore has no version of.
+    plugins: RefCell<Option<Box<plugin::Plugins>>>,
+    plugins_tried: bool,
+    pub plugin_use: plugin_events::Use,
+    /// The event a plugin raised that is being run: instance, condition.
+    plugin_event: Option<(u32, i16)>,
+    plugin_depth: u32,
     /// State of "global" objects, carried into the next frame that has them.
     globals: HashMap<u16, GlobalObjectState>,
     /// True while running the "end of frame" events before a frame change.
@@ -429,6 +438,11 @@ impl Runtime {
             files,
             exts: HashMap::default(),
             ext_shared: ext::Shared::default(),
+            plugins: RefCell::new(None),
+            plugins_tried: false,
+            plugin_use: plugin_events::Use::from_env(),
+            plugin_event: None,
+            plugin_depth: 0,
             globals: HashMap::default(),
             end_of_frame_pass: false,
             triggered_pass: events::Trigger::None,
@@ -576,6 +590,7 @@ impl Runtime {
             self.audio.stop_music();
         }
         self.instances.clear();
+        self.drop_plugin_objects();
         self.layer_fx.clear();
         self.invalidate_index();
         self.bullets.clear();
@@ -802,7 +817,9 @@ impl Runtime {
         }
         self.instances.push(inst);
         self.note_pushed();
-        Some(self.instances.len() - 1)
+        let idx = self.instances.len() - 1;
+        self.create_plugin_object(idx);
+        Some(idx)
     }
 
     /// Advance the game by one tick.
@@ -907,6 +924,7 @@ impl Runtime {
             self.run_events(input, None);
         }
         self.triggered_pass = events::Trigger::None;
+        self.update_plugins(input);
         self.run_events(input, None);
         self.group_just_activated.clear();
         self.timers_fired.clear();
@@ -920,6 +938,7 @@ impl Runtime {
         self.timer_ms += 1000.0 / self.frame_rate as f64;
         if self.instances.iter().any(|i| i.destroyed) {
             self.instances.retain(|i| !i.destroyed);
+            self.drop_plugin_objects();
             self.invalidate_index();
         }
         if self.pending.is_some() {

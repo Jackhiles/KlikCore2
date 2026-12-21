@@ -46,7 +46,7 @@ fn parse(text: &str) -> Vec<(String, Vec<(String, String)>)> {
 
 impl Ini {
     /// File names without a folder live in %APPDATA%\MMFApplications, like the original object.
-    fn resolve(name: &str, fs: &SaveFs) -> String {
+    pub(crate) fn resolve(name: &str, fs: &SaveFs) -> String {
         if name.contains(['\\', '/', ':']) {
             name.to_string()
         } else {
@@ -129,6 +129,18 @@ impl Ini {
         self.save(fs);
     }
 
+    /// The Ini object's values are whole numbers: the plugin reads the digits the text
+    /// starts with ("3.5" is 3, "a" is 0).
+    fn whole(&self, group: &str, item: &str) -> Value {
+        let s = self.get(group, item).unwrap_or("").trim_start();
+        let (sign, digits) = match s.strip_prefix('-') {
+            Some(d) => (-1, d),
+            None => (1, s.strip_prefix('+').unwrap_or(s)),
+        };
+        let n = digits.bytes().take_while(u8::is_ascii_digit).fold(0i64, |n, d| (n * 10 + (d - b'0') as i64).min(1 << 32));
+        Value::Int((sign * n).clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+    }
+
     fn value(&self, group: &str, item: &str) -> Value {
         let s = self.get(group, item).unwrap_or("0").trim();
         match s.parse::<i32>() {
@@ -184,10 +196,10 @@ impl Extension for Ini {
     fn expression(&self, idx: usize, args: &[Value], _fs: &SaveFs) -> Option<Value> {
         let (g, i) = (&self.group, &self.item);
         Some(match idx {
-            0 => self.value(g, i),
+            0 => self.whole(g, i),
             1 => self.string(g, i),
-            2 => self.value(g, &arg_s(args, 0)),
-            3 => self.value(&arg_s(args, 0), &arg_s(args, 1)),
+            2 => self.whole(g, &arg_s(args, 0)),
+            3 => self.whole(&arg_s(args, 0), &arg_s(args, 1)),
             4 => self.string(g, &arg_s(args, 0)),
             5 => self.string(&arg_s(args, 0), &arg_s(args, 1)),
             _ => return None,
@@ -195,7 +207,8 @@ impl Extension for Ini {
     }
 }
 
-/// "Ini++ v1.5" (INI++15.mfx); names and numbers are the plugin's own (`--plugins` lists
+/// "Ini++ v1.5" (INI++15.mfx). The plugin itself is preferred (`ext::PREFER_PLUGIN`); this
+/// simpler version serves games whose copy can't be run. Names and numbers are the plugin's own (`--plugins` lists
 /// them). Changes are always saved. Not done: its dialog, search, undo, global values,
 /// saved objects, hashing, compression and encryption, CSV and charts. The object's settings
 /// can name a file (no folder: it lives in MMFApplications, like the standard Ini object's;
@@ -208,13 +221,16 @@ pub struct IniPlus {
 }
 
 impl IniPlus {
+    /// The file the object's settings name.
+    pub fn file_name(data: &[u8]) -> Option<String> {
+        let name: String = data.get(2..)?.iter().take(260).take_while(|&&b| b != 0).map(|&b| b as char).collect();
+        (!name.trim().is_empty()).then(|| name.trim().to_string())
+    }
+
     pub fn from_data(data: Option<&[u8]>) -> Self {
-        let name: String = data
-            .and_then(|d| d.get(2..))
-            .map(|d| d.iter().take(260).take_while(|&&b| b != 0).map(|&b| b as char).collect())
-            .unwrap_or_default();
+        let name = data.and_then(Self::file_name);
         let ini = Ini { group: String::new(), ..Default::default() };
-        IniPlus { ini: std::cell::RefCell::new(ini), pending: std::cell::RefCell::new((!name.trim().is_empty()).then(|| name.trim().to_string())) }
+        IniPlus { ini: std::cell::RefCell::new(ini), pending: std::cell::RefCell::new(name) }
     }
 
     /// Load the file the settings name, the first time the object is used.
@@ -393,6 +409,13 @@ mod tests {
         assert_eq!(ini.value("game", "MONEY"), Value::Int(150));
         assert_eq!(ini.string("GAME", "name"), Value::Str("Bob".into()));
         assert_eq!(ini.value("GAME", "missing"), Value::Int(0));
+    }
+
+    #[test]
+    fn ini_values_are_whole_numbers() {
+        let ini = Ini { data: parse("[g]\na=3.5\nb=-12x\nc=word\nd=99999999999\n"), ..Default::default() };
+        let v = |i| ini.whole("g", i);
+        assert_eq!((v("a"), v("b"), v("c"), v("d"), v("e")), (Value::Int(3), Value::Int(-12), Value::Int(0), Value::Int(i32::MAX), Value::Int(0)));
     }
 
     /// "Delete current group" (9) must leave the other groups alone; "clear all" is 32.

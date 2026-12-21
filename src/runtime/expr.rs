@@ -358,6 +358,12 @@ impl<'a> Eval<'a> {
             .object(oi)
             .map_or(ObjectKind::Unknown(0), |o| o.kind)
         {
+            if t.num >= 80 && rt.plugin_serves_oi(oi) {
+                let Some(idx) = rt.pick(oi, self.sel, self.cur) else { return Value::Int(0) };
+                if let Some(v) = rt.plugin_expression(idx, t.object_type, t.num, a) {
+                    return v;
+                }
+            }
             if t.num >= 80 && rt.oi_has_widget(oi) {
                 let Some(idx) = rt.pick(oi, self.sel, self.cur) else {
                     return Value::Int(0);

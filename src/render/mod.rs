@@ -1002,6 +1002,7 @@ struct Viewer {
     log: crate::log::Log,
     /// Unsupported features already written to the log.
     logged_unimplemented: usize,
+    logged_plugin_problems: usize,
     /// An error message shown on screen until the given time.
     notice: Option<(String, f64)>,
     /// Consecutive ticks that failed; the game pauses if this keeps growing.
@@ -1509,6 +1510,11 @@ impl Viewer {
 
     /// Write newly hit unsupported features to the log file.
     fn log_unimplemented(&mut self) {
+        let problems = self.rt.plugin_problems();
+        for p in problems.iter().skip(self.logged_plugin_problems) {
+            self.log.line(p);
+        }
+        self.logged_plugin_problems = problems.len();
         let un = self.rt.unimplemented.borrow();
         if un.len() == self.logged_unimplemented {
             return;
@@ -2252,6 +2258,7 @@ pub async fn run(game: GameData, opts: ViewerOptions) {
         fullscreen: false,
         log: crate::log::Log::open(&save_root),
         logged_unimplemented: 0,
+        logged_plugin_problems: 0,
         notice: None,
         failed_ticks: 0,
         pad: gamepad::Gamepad::new(&opts.settings, &controls),

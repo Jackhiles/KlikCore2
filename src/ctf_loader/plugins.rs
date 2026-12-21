@@ -1,8 +1,8 @@
 //! What a game's plugins (`.mfx` extensions) call their own conditions, actions and
 //! expressions.
 //!
-//! A built game carries its plugins. They are 32-bit Windows libraries, and KlikCore never
-//! runs them; but most still hold the labels and numbered tables the Fusion editor showed
+//! A built game carries its plugins: 32-bit Windows libraries. Those KlikCore has no version
+//! of are run in an emulator (`runtime/plugin.rs`); this module only reads them. Most still hold the labels and numbered tables the Fusion editor showed
 //! in its menus, as plain data. Reading those says exactly what "action 93" of a plugin is
 //! ("Set jump strength to %0") and which parameters it takes.
 //!
@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 pub struct Entry {
     pub title: String,
     pub params: Vec<String>,
+    pub flags: u16,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -56,16 +57,10 @@ pub struct Plugins(pub Vec<Plugin>);
 
 impl Plugins {
     pub fn read(game: &GameData) -> Self {
-        let Ok(file) = std::fs::File::open(&game.path) else { return Self::default() };
-        // SAFETY: read-only view of a file nothing here writes to (as the loader's own map).
-        let Ok(data) = (unsafe { memmap2::Mmap::map(&file) }) else { return Self::default() };
         let mut out = Vec::new();
-        for f in &game.pack_files {
-            let Some(name) = strip_mfx(&f.name) else { continue };
-            let Some(raw) = data.get(f.offset..f.offset + f.size as usize) else { continue };
-            let dll = if raw.starts_with(b"MZ") { raw.to_vec() } else { inflate(raw, raw.len() * 3).unwrap_or_default() };
+        for (name, dll) in libraries(game) {
             let mut p = read_plugin(&dll).unwrap_or_default();
-            p.name = name.to_string();
+            p.name = name;
             if !p.is_empty() {
                 out.push(p);
             }
@@ -89,6 +84,22 @@ impl Plugins {
     }
 }
 
+/// The plugin libraries a game carries: (name without `.mfx`, contents).
+pub fn libraries(game: &GameData) -> Vec<(String, Vec<u8>)> {
+    let Ok(file) = std::fs::File::open(&game.path) else { return Vec::new() };
+    // SAFETY: read-only view of a file nothing here writes to (as the loader's own map).
+    let Ok(data) = (unsafe { memmap2::Mmap::map(&file) }) else { return Vec::new() };
+    game.pack_files
+        .iter()
+        .filter_map(|f| {
+            let name = strip_mfx(&f.name)?;
+            let raw = data.get(f.offset..f.offset + f.size as usize)?;
+            let dll = if raw.starts_with(b"MZ") { raw.to_vec() } else { inflate(raw, raw.len() * 3).unwrap_or_default() };
+            Some((name.to_string(), dll))
+        })
+        .collect()
+}
+
 fn strip_mfx(name: &str) -> Option<&str> {
     let cut = name.len().checked_sub(4)?;
     name.get(cut..)?.eq_ignore_ascii_case(".mfx").then(|| &name[..cut])
@@ -100,6 +111,11 @@ fn u16_at(b: &[u8], o: usize) -> Option<u16> {
 
 fn u32_at(b: &[u8], o: usize) -> Option<usize> {
     b.get(o..o.checked_add(4)?).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]) as usize)
+}
+
+/// The flags of a plugin's conditions, in order (empty if its file doesn't list them).
+pub fn condition_flags(dll: &[u8]) -> Vec<u16> {
+    read_plugin(dll).unwrap_or_default().conditions.iter().map(|c| c.flags).collect()
 }
 
 fn read_plugin(dll: &[u8]) -> Option<Plugin> {
@@ -189,7 +205,7 @@ fn chain(b: &[u8], mut at: usize, strings: &HashMap<u16, String>) -> (Vec<Entry>
             break;
         }
         let params = (0..n).map(|k| u16_at(b, at + 10 + 2 * (n + k)).and_then(|s| strings.get(&s)).cloned().unwrap_or_default()).collect();
-        out.push(Entry { title: clean(title), params });
+        out.push(Entry { title: clean(title), params, flags: u16_at(b, at + 6).unwrap_or(0) });
         at += 10 + 4 * n;
     }
     (out, at)
@@ -286,6 +302,8 @@ fn from_json(d: &[u8]) -> Option<Plugin> {
                 .flatten()
                 .map(|p| p.get(1).and_then(|n| n.as_str()).unwrap_or("").to_string())
                 .collect(),
+            // As in the tables: 0x20 for a condition checked on every loop.
+            flags: if e.get("Triggered").and_then(|t| t.as_bool()).unwrap_or(true) { 0 } else { 0x20 },
         }).collect()
     };
     let p = Plugin { name: String::new(), conditions: list("Conditions"), actions: list("Actions"), expressions: list("Expressions") };
@@ -375,7 +393,7 @@ mod tests {
         b.extend([0xff; 40]);
         let p = Plugin { name: "Demo".into(), ..tables(&b, &strings) };
         assert_eq!(p.entry("cond", -81).unwrap().title, "Is ready");
-        assert_eq!(p.entry("act", 81).unwrap(), &Entry { title: "Set speed to %0".into(), params: vec!["Speed".into()] });
+        assert_eq!(p.entry("act", 81).unwrap(), &Entry { title: "Set speed to %0".into(), params: vec!["Speed".into()], ..p.entry("act", 81).unwrap().clone() });
         assert_eq!(p.entry("expr", 80).unwrap().title, "GetSpeed(");
         assert!(p.entry("act", 82).is_none() && p.entry("cond", 80).is_none());
         let all = Plugins(vec![p]);

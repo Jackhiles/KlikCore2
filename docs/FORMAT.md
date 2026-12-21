@@ -10,7 +10,8 @@ checked against real Fusion 2.5 builds (ANSI build 258, Unicode builds 289 and 2
 2. Optional pack at the overlay start, magic `wwww`:
    `+8 header_size u32, data_size u32, format u32, 0 u32, 0 u32, count u32`, then from `start + header_size`
    `count` × `{ name_len u16, name[name_len] (ANSI or UTF-16), bingo u32, size u32, data[size] }`.
-   It holds runtime DLLs and extensions (`mmfs2.dll`, `*.mfx`, `*.sft`). We list it but don't use it.
+   It holds runtime DLLs and extensions (`mmfs2.dll`, `*.mfx`, `*.sft`). The plugins (`.mfx`) are read for the names of their
+   features, and those KlikCore has no version of are run in its emulator (`src/x86`); nothing else in it is used.
 3. Game data header. The loader scans for `PAME`/`PAMU` followed by first chunk id `0x2223`. Verified.
 
 ### Game data header (16 bytes)

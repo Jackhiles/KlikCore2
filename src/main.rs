@@ -361,6 +361,17 @@ fn main() -> Result<()> {
     }
     if cli.plugins {
         print!("{}", ctf_loader::plugins::report(&game));
+        let nowhere = std::env::temp_dir().join("klikcore-plugins");
+        let files = klikcore::runtime::files::SaveFs::new(&game.path, nowhere);
+        if let Some(mut p) = klikcore::runtime::plugin::Plugins::new(&game, files) {
+            println!("\nRunning the game's own plugin files:");
+            for (name, r) in p.report() {
+                match r {
+                    Ok(s) => println!("  {name}: starts ({s})"),
+                    Err(e) => println!("  {name}: can't be run, {e}"),
+                }
+            }
+        }
         return Ok(());
     }
     if cli.probe {
@@ -646,7 +657,7 @@ fn run_probe(game: ctf_loader::GameData, save_dir: Option<PathBuf>) {
     use std::collections::BTreeMap;
     let frames = game.frames.len();
     let names: Vec<String> = game.frames.iter().map(|f| f.name.clone()).collect();
-    let plugins = ctf_loader::plugins::Plugins::read(&game);
+    let plugins = runtime::plugin::names(&game);
     let save_dir = save_dir.unwrap_or_else(|| std::env::temp_dir().join(format!("klikcore-probe-{}", std::process::id())));
     let mut rt = runtime::Runtime::with_save_root(game, 0, Some(save_dir));
     rt.files.isolated = true;
@@ -679,6 +690,9 @@ fn run_probe(game: ctf_loader::GameData, save_dir: Option<PathBuf>) {
         let list: Vec<String> = fr.iter().take(6).map(|f| format!("{f} \"{}\"", names[*f])).collect();
         let more = if fr.len() > 6 { format!(" +{}", fr.len() - 6) } else { String::new() };
         println!("  {:3} frames  {}  [{}{more}]", fr.len(), plugins.describe(k), list.join(", "));
+    }
+    for p in rt.plugin_problems() {
+        println!("  {p}");
     }
     for (f, m) in &crashed {
         println!("  PANIC in frame {f} \"{}\": {m}", names[*f]);

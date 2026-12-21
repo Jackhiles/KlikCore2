@@ -9,7 +9,7 @@ mod get;
 pub mod ctrlx;
 mod gsx;
 mod inert;
-mod ini;
+pub mod ini;
 mod joystick;
 mod kcfile;
 mod kcarray;
@@ -93,6 +93,21 @@ fn system_language_id() -> u16 {
             _ => 1033,
         }
     }
+}
+
+/// Plugins whose own file is run even though KlikCore has a version of them: it does more,
+/// and more exactly.
+const PREFER_PLUGIN: [&str; 1] = ["ini++15"];
+
+/// Does KlikCore have its own version of this extension? (Otherwise the game's own plugin
+/// file is run.)
+pub fn has_own(name: &str) -> bool {
+    // Handled by the event engine and the renderer themselves.
+    const ENGINE: [&str; 8] = ["txtblt", "perspective", "layer", "platform", "kcmouse", "select", "crasher", "kccursor"];
+    if PREFER_PLUGIN.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+        return false;
+    }
+    ENGINE.iter().any(|n| n.eq_ignore_ascii_case(name)) || create(name, None, &Shared::default()).is_some()
 }
 
 /// Create the native implementation for an extension file name (e.g. "kcini"), if we have

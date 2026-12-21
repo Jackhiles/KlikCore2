@@ -83,7 +83,7 @@ impl Driver {
 /// the launcher reads it with `parse_sweep`).
 pub fn sweep(game: crate::ctf_loader::GameData, ticks: u64, save_dir: std::path::PathBuf) -> String {
     let frames = game.frames.len();
-    let plugins = crate::ctf_loader::plugins::Plugins::read(&game);
+    let plugins = super::plugin::names(&game);
     let mut rt = Runtime::with_save_root(game, 0, Some(save_dir));
     let t = std::time::Instant::now();
     for f in 0..frames {
@@ -105,6 +105,9 @@ pub fn sweep(game: crate::ctf_loader::GameData, ticks: u64, save_dir: std::path:
     let un = rt.unimplemented.borrow();
     let mut v: Vec<_> = un.iter().collect();
     v.sort_by(|a, b| b.1.cmp(a.1));
+    for p in rt.plugin_problems() {
+        out += &format!("{p}\n");
+    }
     out += &format!("unimplemented features hit ({}):\n", v.len());
     for (k, n) in v.iter().take(100) {
         out += &format!("  {n:8}  {}\n", plugins.describe(k));
