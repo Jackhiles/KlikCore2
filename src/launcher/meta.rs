@@ -174,7 +174,7 @@ pub fn parse_sweep(output: &str) -> Option<Compat> {
     let head = lines.next()?;
     let n: u32 = head.split('(').nth(1)?.split(')').next()?.trim().parse().ok()?;
     let mut details: Vec<String> = Vec::new();
-    for l in lines.take(8) {
+    for l in lines.take(100) {
         // "   12  act Active/42"; anything else (log lines on the same stream) ends the list.
         let mut w = l.split_whitespace();
         let (Some(count), what) = (w.next().filter(|c| c.parse::<u64>().is_ok()), w.collect::<Vec<_>>().join(" ")) else { break };

@@ -23,6 +23,7 @@
 //! expect "door" value 0 = 1  # an object's state: counter | value N | x | y | visible, with = != < > <= >=
 //! expect "door" @2 x > 100   # only the 2nd instance named "door"
 //! expect_visited title       # frame entered at some point
+//! expect_playing Menu        # the sound called "Menu" is playing (expect_silent: it isn't)
 //! expect_save app/save1.txt  # file written into the (temporary) save folder
 //! sweep 300                  # run every frame for 300 ticks
 //! expect_no_unimplemented    # nothing unsupported was hit
@@ -82,6 +83,7 @@ impl Driver {
 /// the launcher reads it with `parse_sweep`).
 pub fn sweep(game: crate::ctf_loader::GameData, ticks: u64, save_dir: std::path::PathBuf) -> String {
     let frames = game.frames.len();
+    let plugins = crate::ctf_loader::plugins::Plugins::read(&game);
     let mut rt = Runtime::with_save_root(game, 0, Some(save_dir));
     let t = std::time::Instant::now();
     for f in 0..frames {
@@ -104,8 +106,8 @@ pub fn sweep(game: crate::ctf_loader::GameData, ticks: u64, save_dir: std::path:
     let mut v: Vec<_> = un.iter().collect();
     v.sort_by(|a, b| b.1.cmp(a.1));
     out += &format!("unimplemented features hit ({}):\n", v.len());
-    for (k, n) in v.iter().take(30) {
-        out += &format!("  {n:8}  {k}\n");
+    for (k, n) in v.iter().take(100) {
+        out += &format!("  {n:8}  {}\n", plugins.describe(k));
     }
     out
 }
@@ -240,7 +242,16 @@ pub fn run_scenario(path: &Path) -> Result<ScenarioResult> {
                             )));
                         }
                     }
-                    "expect_visited" => {
+                    "expect_playing" | "expect_silent" => {
+                let d = driver.as_ref().context("no game yet")?;
+                let h = d.rt.game.sounds.sounds.iter().find(|x| x.name.eq_ignore_ascii_case(rest)).map(|x| x.handle);
+                let Some(h) = h else { bail!("{}", at(&format!("no sound called \"{rest}\""))) };
+                if d.rt.audio.is_sample_playing(h) != (cmd == "expect_playing") {
+                    let state = if cmd == "expect_playing" { "not playing" } else { "still playing" };
+                    result.failures.push(at(&format!("\"{rest}\" is {state}")));
+                }
+            }
+            "expect_visited" => {
                         if !d.rt.frame_log.iter().any(|&f| d.frame_matches(f, rest)) {
                             result.failures.push(at(&format!("frame {rest} was never entered")));
                         }

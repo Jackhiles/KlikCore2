@@ -323,6 +323,30 @@ impl<'a> Eval<'a> {
         }
     }
 
+    /// Layer object expressions (names and numbers are the plugin's own). Layers count from 1.
+    fn layer_expr(&self, num: i16, a: &[Value]) -> Option<Value> {
+        let rt = self.rt;
+        let named = || rt.layer_named(&a.first().map(Value::as_string).unwrap_or_default());
+        let index = || (a.first().map_or(1, Value::as_i32) - 1).max(0) as usize;
+        let layers = &rt.frame().layers;
+        // By name: 90, 91, 98, 99, 104, 105.
+        let l = if matches!(num, 90 | 91 | 94 | 98 | 99 | 104 | 105) { named() } else { Some(index()) };
+        let fx = l.map(|l| rt.layer_fx(l)).unwrap_or_default();
+        let coef = l.and_then(|l| layers.get(l)).map_or((1.0, 1.0), |l| l.scroll_coefficients());
+        Some(match num {
+            88 | 90 => Value::Float(fx.offset[0] as f64),
+            89 | 91 => Value::Float(fx.offset[1] as f64),
+            92 => Value::Int(layers.len() as i32),
+            93 => Value::Str(layers.get(index()).map(|l| l.name.clone()).unwrap_or_default()),
+            94 => Value::Int(l.map_or(0, |l| l as i32 + 1)),
+            96 | 98 => Value::Float(coef.0 as f64),
+            97 | 99 => Value::Float(coef.1 as f64),
+            101 | 104 => Value::Int(255 - fx.alpha as i32),
+            102 | 105 => Value::Int(fx.rgb[0] as i32 | (fx.rgb[1] as i32) << 8 | (fx.rgb[2] as i32) << 16),
+            _ => return None,
+        })
+    }
+
     fn object_expr(&self, t: &Token, a: &[Value]) -> Value {
         let rt = self.rt;
         let oi = t.object_info;
@@ -346,17 +370,33 @@ impl<'a> Eval<'a> {
             // Layer object: a layer's X offset (88, layer 1-based) and how many layers there
             // are (92); Mouse object: the pointer's position (80 / 81).
             let label = rt.ace_owner_label(t.object_type);
-            if label.eq_ignore_ascii_case("ext:layer") && matches!(t.num, 88 | 92) {
-                return if t.num == 92 {
-                    Value::Int(rt.frame().layers.len() as i32)
-                } else {
-                    let n = (a.first().map_or(1, Value::as_i32) - 1).max(0) as usize;
-                    Value::Float(rt.layer_fx(n).offset[0] as f64)
-                };
+            if label.eq_ignore_ascii_case("ext:layer") {
+                if let Some(v) = self.layer_expr(t.num, a) {
+                    return v;
+                }
             }
-            // Text Blitter: its text.
-            if t.num == 80 && label.eq_ignore_ascii_case("ext:txtblt") {
-                return rt.pick(oi, self.sel, self.cur).map_or(Value::Str(String::new()), |i| Value::Str(rt.instances[i].text.clone()));
+            if label.eq_ignore_ascii_case("ext:txtblt") {
+                let Some(i) = rt.pick(oi, self.sel, self.cur) else { return Value::Int(0) };
+                let inst = &rt.instances[i];
+                match t.num {
+                    99 => return Value::Int(inst.x as i32),
+                    100 => return Value::Int(inst.y as i32),
+                    _ => {}
+                }
+                let ints: Vec<i32> = a.iter().map(Value::as_i32).collect();
+                let s = a.first().map(Value::as_string).unwrap_or_default();
+                if let Some(v) = inst.blit.as_ref().and_then(|f| f.expression(t.num, &inst.text, &ints, &s)) {
+                    return v;
+                }
+            }
+            // Multiple Touch: how many touches (80) and where (82 / 83): the mouse is touch 0.
+            if label.eq_ignore_ascii_case("ext:multipletouch") && matches!(t.num, 80 | 82 | 83) {
+                let (mx, my) = rt.input_mouse;
+                return Value::Int(match t.num {
+                    80 => rt.mouse_was_down as i32,
+                    82 => mx as i32,
+                    _ => my as i32,
+                });
             }
             if label.eq_ignore_ascii_case("ext:platform") {
                 if let Some(v) = rt.pmo_expression(oi, t.num) {
@@ -423,6 +463,11 @@ impl<'a> Eval<'a> {
             (_, 27) => Value::Int(255 - inst.tint[3] as i32),
             (_, 30) => inst.value(a.first().map_or(0, Value::as_i32).max(0) as usize),
             (_, 31) => Value::Str(inst.string(a.first().map_or(0, Value::as_i32).max(0) as usize)),
+            // Distance from the object to a point (x, y): the companion of the angle below.
+            (_, 32) => {
+                let (px, py) = (a.first().map_or(0.0, Value::as_f64), a.get(1).map_or(0.0, Value::as_f64));
+                Value::Int((px - inst.x).hypot(py - inst.y) as i32)
+            }
             // Angle from the object to a point (x, y): 0 = right, counter-clockwise (inferred:
             // a game turns eyes towards the player with it).
             (_, 33) => {
@@ -436,6 +481,8 @@ impl<'a> Eval<'a> {
             // How many instances are selected now, and this instance's number.
             (_, 45) => Value::Int(rt.candidates(oi, self.sel).len() as i32),
             (_, 46) => Value::Int(rt.instance_number(oi, idx)),
+            // The paragraph shown, counted from 1.
+            (ObjectKind::Text, 80) => Value::Int(inst.paragraph as i32 + 1),
             // Text of paragraph N (0-based).
             (ObjectKind::Text, 82) => {
                 let n = a.first().map_or(0, Value::as_i32).max(0) as usize;

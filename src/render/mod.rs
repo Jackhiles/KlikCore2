@@ -1918,10 +1918,14 @@ impl Viewer {
                 );
             }
             Visual::Blit { image, cell_w, cell_h, cells, .. } => {
-                let Some(sp) = self.textures.get(&self.rt.game, *image) else {
+                let sprite = match self.rt.recolor_source(*image) {
+                    Some((src, swaps)) => self.textures.get_recolored(&self.rt.game, *image, src, &swaps),
+                    None => self.textures.get(&self.rt.game, *image),
+                };
+                let Some(sp) = sprite else {
                     return;
                 };
-                let tint = Color::new(1.0, 1.0, 1.0, item.tint[3] as f32 / 255.0);
+                let tint = rgba(item.tint);
                 let size = vec2(*cell_w, *cell_h) * xf.scale;
                 for [sx, sy, dx, dy] in cells {
                     let params = DrawTextureParams { dest_size: Some(size), source: Some(sp.sub(*sx, *sy, *cell_w, *cell_h)), ..Default::default() };

@@ -47,6 +47,11 @@ impl AppHeader {
         self.flags & app_flags::STRETCH != 0
     }
 
+    /// "Play sounds over frames" is off: sounds stop when the frame changes.
+    pub fn sounds_stop_with_frame(&self) -> bool {
+        self.new_flags & 1 == 0
+    }
+
     /// Multimedia Fusion 1.5 layout: no size prefix, score/lives stored as-is,
     /// six keys per player and no frame rate (the runtime ran at 50 fps).
     pub fn parse_old(data: &[u8]) -> Result<Self> {

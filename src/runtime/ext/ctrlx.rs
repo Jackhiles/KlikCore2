@@ -1,10 +1,11 @@
 //! "Control X" (ctrlx.mfx): keyboard tests by key name, so games can let players rebind
 //! keys by storing names like "X", "Space" or "Down".
 //!
-//! Implemented: condition 0, "key is pressed (by name)"; 5, the same by virtual-key code;
-//! 4 and 9, "any key is pressed" (inferred from use: games test them for keyboard activity).
-//! Other conditions answer false. Actions ("force keys up" and the like) change nothing:
-//! a key is down here only while the player holds it.
+//! Names and numbers are the plugin's own (`--plugins` lists them). Conditions: a key by name
+//! is held (0, 2), newly pressed (1) or up (3); the same by virtual-key code (5, 7, 6, 8);
+//! any key held (4, 9) or none (10). Keys can't be disabled, and Alt+F4 and the lock keys
+//! are left to the system: those conditions are false. Actions (simulated keys, player
+//! controls) change nothing: a key is down here only while the player holds it.
 
 use super::{arg_i, arg_s, Extension};
 use crate::ctf_loader::events::Comparison;
@@ -19,6 +20,8 @@ pub type Keys = Rc<RefCell<HashSet<u16>>>;
 
 pub struct ControlX {
     pub keys: Keys,
+    /// The keys held the tick before.
+    pub before: Keys,
 }
 
 /// Windows virtual-key code for a key name as Windows' key-name API spells it.
@@ -116,29 +119,41 @@ impl Extension for KeyObject {
 
 impl Extension for ControlX {
     fn condition(&self, idx: usize, args: &[Value], _cmp: Comparison, _fs: &SaveFs) -> Option<bool> {
-        match idx {
-            0 => Some(vk_for_name(&arg_s(args, 0)).is_some_and(|vk| {
-                let keys = self.keys.borrow();
+        let named = |keys: &Keys| {
+            vk_for_name(&arg_s(args, 0)).is_some_and(|vk| {
+                let keys = keys.borrow();
                 // Shift / Ctrl / Alt by name match either side.
                 keys.contains(&vk) || matches!(vk, 0x10..=0x12) && keys.iter().any(|k| (0xA0..=0xA5).contains(k) && (k - 0xA0) / 2 == vk - 0x10)
-            })),
-            4 | 9 => Some(self.keys.borrow().iter().any(|&k| k > 6)),
-            5 => Some(self.keys.borrow().contains(&(arg_i(args, 0).clamp(0, 255) as u16))),
-            _ => Some(false),
-        }
+            })
+        };
+        let coded = |keys: &Keys| keys.borrow().contains(&(arg_i(args, 0).clamp(0, 255) as u16));
+        let any = || self.keys.borrow().iter().any(|&k| k > 6);
+        Some(match idx {
+            0 | 2 => named(&self.keys),
+            1 => named(&self.keys) && !named(&self.before),
+            3 => !named(&self.keys),
+            4 | 9 => any(),
+            5 | 7 => coded(&self.keys),
+            6 => coded(&self.keys) && !coded(&self.before),
+            8 => !coded(&self.keys),
+            10 => !any(),
+            _ => false,
+        })
     }
 
     fn action(&mut self, _idx: usize, _args: &[Value], _fs: &SaveFs) -> bool {
         true
     }
 
-    fn expression(&self, idx: usize, _args: &[Value], _fs: &SaveFs) -> Option<Value> {
-        // 0: the name of a key being held (key setup screens), "" if none.
-        (idx == 0).then(|| {
-            let keys = self.keys.borrow();
-            let mut held: Vec<u16> = keys.iter().copied().filter(|&k| k > 4).collect();
-            held.sort_unstable();
-            Value::Str(held.first().map_or_else(String::new, |&k| name_for_vk(k)))
+    fn expression(&self, idx: usize, args: &[Value], _fs: &SaveFs) -> Option<Value> {
+        // The key being held, by name (0) or code (1), for key setup screens.
+        let held = || self.keys.borrow().iter().copied().filter(|&k| k > 4).min();
+        Some(match idx {
+            0 => Value::Str(held().map_or_else(String::new, name_for_vk)),
+            1 => Value::Int(held().unwrap_or(0) as i32),
+            2 => Value::Int(vk_for_name(&arg_s(args, 0)).unwrap_or(0) as i32),
+            3 => Value::Str(name_for_vk(arg_i(args, 0).clamp(0, 255) as u16)),
+            _ => return None,
         })
     }
 }

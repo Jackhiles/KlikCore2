@@ -58,6 +58,8 @@ pub fn effect_by_name(name: &str) -> Option<u16> {
 
 #[derive(Debug, Clone, Default)]
 pub struct MoveState {
+    /// Directions an action allowed (a 32-bit mask) in place of the movement's own.
+    pub allowed_dirs: Option<u32>,
     pub index: usize,
     pub speed: f64,
     pub forced_speed: Option<f64>,
@@ -502,7 +504,8 @@ impl Instance {
                     return;
                 }
                 let dir = angle_to_dir(dx as f64, dy as f64);
-                if *directions != 0 && directions & (1 << dir) == 0 {
+                let directions = self.movement.allowed_dirs.unwrap_or(*directions);
+                if directions != 0 && directions & (1 << dir) == 0 {
                     self.movement.speed = 0.0;
                     return;
                 }

@@ -20,6 +20,8 @@ pub enum ContainerKind {
 #[derive(Debug, Clone)]
 pub struct PackFile {
     pub name: String,
+    /// Where its (usually zlib-packed) contents start in the game file, and their size.
+    pub offset: usize,
     pub size: u32,
 }
 
@@ -98,11 +100,12 @@ fn parse_pack(data: &[u8], off: usize, unicode: bool) -> Result<(Vec<PackFile>, 
         );
         let _bingo = r.read_u32()?;
         let size = r.read_u32()?;
+        let offset = r.pos();
         r.skip(size as usize)?;
         if name.is_empty() || name.chars().any(|c| c.is_control()) {
             bail!("garbled pack file name");
         }
-        files.push(PackFile { name, size });
+        files.push(PackFile { name, offset, size });
     }
     Ok((files, r.pos()))
 }

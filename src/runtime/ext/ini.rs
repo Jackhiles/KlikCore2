@@ -195,13 +195,11 @@ impl Extension for Ini {
     }
 }
 
-/// "Ini++ v1.5" (INI++15.mfx), as far as games use it (inferred from use):
-/// actions 78 load a file (path; its options are ignored: changes are always saved),
-/// 0 set the current group, 1 set a value (item, a flag, value) and 2 a string (item,
-/// text) in it, 14 set a value (group, item, a flag, value), 9 clear everything;
-/// expressions 0 / 1 read a value / string of the current group (item, default), 8 a value
-/// (group, item, default). The object's settings can name a file (no folder: it lives in
-/// MMFApplications, like the standard Ini object's; unconfirmed), loaded when first used.
+/// "Ini++ v1.5" (INI++15.mfx); names and numbers are the plugin's own (`--plugins` lists
+/// them). Changes are always saved. Not done: its dialog, search, undo, global values,
+/// saved objects, hashing, compression and encryption, CSV and charts. The object's settings
+/// can name a file (no folder: it lives in MMFApplications, like the standard Ini object's;
+/// unconfirmed), loaded when first used.
 #[derive(Default)]
 pub struct IniPlus {
     ini: std::cell::RefCell<Ini>,
@@ -240,47 +238,118 @@ impl IniPlus {
 }
 
 impl Extension for IniPlus {
-    /// Conditions (inferred from use: a game shows its "continue" code only when its save
-    /// group and item exist): -84 a group exists, -85 an item exists in a group.
     fn condition(&self, idx: usize, args: &[Value], _: Comparison, fs: &SaveFs) -> Option<bool> {
         self.ready(fs);
         let ini = self.ini.borrow();
-        let group = |g: &str| ini.data.iter().find(|(n, _)| n.eq_ignore_ascii_case(g.trim()));
+        let group = |g: &str| ini.data.iter().any(|(n, _)| n.eq_ignore_ascii_case(g.trim()));
         match idx {
-            3 => Some(group(&arg_s(args, 0)).is_some()),
+            0 => Some(group(&ini.group)),
+            1 => Some(ini.get(&ini.group, arg_s(args, 0).trim()).is_some()),
+            3 => Some(group(&arg_s(args, 0))),
             4 => Some(ini.get(arg_s(args, 0).trim(), arg_s(args, 1).trim()).is_some()),
+            // Its dialog, search and undo events never happen.
+            7..=9 | 13..=14 | 16..=19 => Some(false),
             _ => None,
         }
     }
 
     fn action(&mut self, idx: usize, args: &[Value], fs: &SaveFs) -> bool {
-        if idx != 78 {
+        if !matches!(idx, 42 | 43 | 78) {
             self.ready(fs);
         }
         let mut ini = self.ini.borrow_mut();
         let g = ini.group.clone();
+        let text = |i: usize| args.get(i).map(|v| v.to_string()).unwrap_or_default();
         match idx {
-            78 => {
+            0 => ini.group = arg_s(args, 0),
+            // (item, type, value)
+            1 => ini.set(&g, &arg_s(args, 0), text(2), fs),
+            2 => ini.set(&g, &arg_s(args, 0), arg_s(args, 1), fs),
+            9 => ini.delete(&g, None, fs),
+            10 => ini.delete(&g, Some(&arg_s(args, 0)), fs),
+            // Rename the current group, an item of it, or a group by name.
+            11 | 22 => {
+                let (old, new) = if idx == 11 { (g, arg_s(args, 0)) } else { (arg_s(args, 0), arg_s(args, 1)) };
+                if let Some(e) = ini.data.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&old)) {
+                    e.0 = new.clone();
+                }
+                if ini.group.eq_ignore_ascii_case(&old) {
+                    ini.group = new;
+                }
+                ini.save(fs);
+            }
+            12 => {
+                let (old, new) = (arg_s(args, 0), arg_s(args, 1));
+                if let Some(v) = ini.get(&g, &old).map(str::to_string) {
+                    // Third setting: may it replace an item already called that?
+                    if arg_i(args, 2) != 0 || ini.get(&g, &new).is_none() {
+                        ini.delete(&g, Some(&old), fs);
+                        ini.set(&g, &new, v, fs);
+                    }
+                }
+            }
+            // (group, item, type, value)
+            14 => ini.set(&arg_s(args, 0), &arg_s(args, 1), text(3), fs),
+            15 => ini.set(&arg_s(args, 0), &arg_s(args, 1), arg_s(args, 2), fs),
+            27 => {
+                if let Some(v) = ini.get(&arg_s(args, 0), &arg_s(args, 1)).map(str::to_string) {
+                    ini.set(&arg_s(args, 2), &arg_s(args, 3), v, fs);
+                }
+            }
+            28 => ini.delete(&arg_s(args, 0), None, fs),
+            29 => ini.delete(&arg_s(args, 0), Some(&arg_s(args, 1)), fs),
+            30 => {
+                let item = arg_s(args, 0);
+                for (_, items) in ini.data.iter_mut() {
+                    items.retain(|(k, _)| !k.eq_ignore_ascii_case(&item));
+                }
+                ini.save(fs);
+            }
+            32 => {
+                ini.data.clear();
+                ini.save(fs);
+            }
+            // New file (keeping the data unless told to clear it), load a file, or one of the
+            // two through the menu entry (78).
+            42 => {
+                self.pending.borrow_mut().take();
+                let name = arg_s(args, 0);
+                if !name.is_empty() {
+                    ini.path = Some(Ini::resolve(&name, fs));
+                }
+                if arg_i(args, 1) != 0 {
+                    ini.data.clear();
+                }
+                ini.save(fs);
+            }
+            43 | 78 => {
                 self.pending.borrow_mut().take();
                 ini.path = Some(Ini::resolve(&arg_s(args, 0), fs));
                 ini.load(fs);
             }
-            0 => ini.group = arg_s(args, 0),
-            1 => {
-                let v = args.get(2).map(|v| v.to_string()).unwrap_or_default();
-                ini.set(&g, &arg_s(args, 0), v, fs);
-            }
-            2 => ini.set(&g, &arg_s(args, 0), arg_s(args, 1), fs),
-            9 => {
-                ini.data.clear();
+            44 => ini.save(fs),
+            45 => {
+                ini.path = Some(Ini::resolve(&arg_s(args, 0), fs));
                 ini.save(fs);
             }
-            14 => {
-                let v = args.get(3).map(|v| v.to_string()).unwrap_or_default();
-                ini.set(&arg_s(args, 0), &arg_s(args, 1), v, fs);
+            47 => {
+                ini.path = None;
+                ini.data.clear();
             }
-            // Delete a group (a game's "delete save" button).
-            28 => ini.delete(&arg_s(args, 0), None, fs),
+            // Text in INI format: replace (0) or merge into (1) the data.
+            48 => {
+                if arg_i(args, 1) == 0 {
+                    ini.data.clear();
+                }
+                for (group, items) in parse(&arg_s(args, 0)) {
+                    for (k, v) in items {
+                        ini.set(&group, &k, v, fs);
+                    }
+                }
+                ini.save(fs);
+            }
+            // Settings with nothing to do here: autosave, letter case, quotes, undo.
+            49 | 53 | 55 | 81..=83 => {}
             _ => return false,
         }
         true
@@ -288,19 +357,25 @@ impl Extension for IniPlus {
 
     fn expression(&self, idx: usize, args: &[Value], fs: &SaveFs) -> Option<Value> {
         self.ready(fs);
-        let g = self.ini.borrow().group.clone();
-        match idx {
-            0 => Some(self.get_value(&g, &arg_s(args, 0), args.get(1))),
-            1 => {
-                let ini = self.ini.borrow();
-                Some(match ini.get(&g, &arg_s(args, 0)) {
-                    Some(s) => Value::Str(s.to_string()),
-                    None => Value::Str(args.get(1).map(|v| v.to_string()).unwrap_or_default()),
-                })
-            }
-            8 => Some(self.get_value(&arg_s(args, 0), &arg_s(args, 1), args.get(2))),
-            _ => None,
-        }
+        let ini = self.ini.borrow();
+        let g = ini.group.clone();
+        let string = |group: &str, item: &str, default: Option<&Value>| {
+            Value::Str(ini.get(group, item).map(str::to_string).unwrap_or_else(|| default.map(|v| v.to_string()).unwrap_or_default()))
+        };
+        let count = |group: &str| ini.data.iter().find(|(n, _)| n.eq_ignore_ascii_case(group)).map_or(0, |(_, i)| i.len()) as i32;
+        Some(match idx {
+            0 => self.get_value(&g, &arg_s(args, 0), args.get(1)),
+            1 => string(&g, &arg_s(args, 0), args.get(1)),
+            7 => Value::Int(count(&g)),
+            8 => self.get_value(&arg_s(args, 0), &arg_s(args, 1), args.get(2)),
+            9 => string(&arg_s(args, 0), &arg_s(args, 1), args.get(2)),
+            16 => Value::Int(ini.data.len() as i32),
+            17 => Value::Int(count(&arg_s(args, 0))),
+            18 => Value::Int(ini.data.iter().map(|(_, i)| i.len()).sum::<usize>() as i32),
+            38 => Value::Str(g),
+            40 => Value::Str(ini.path.clone().unwrap_or_default()),
+            _ => return None,
+        })
     }
 }
 
@@ -318,5 +393,25 @@ mod tests {
         assert_eq!(ini.value("game", "MONEY"), Value::Int(150));
         assert_eq!(ini.string("GAME", "name"), Value::Str("Bob".into()));
         assert_eq!(ini.value("GAME", "missing"), Value::Int(0));
+    }
+
+    /// "Delete current group" (9) must leave the other groups alone; "clear all" is 32.
+    #[test]
+    fn ini_plus_deletes_only_what_it_is_told_to() {
+        let dir = std::env::temp_dir().join(format!("klikcore-iniplus-{}", std::process::id()));
+        let mut fs = SaveFs::new(&dir.join("game.exe"), dir.clone());
+        fs.isolated = true;
+        let mut p = IniPlus::from_data(None);
+        let s = |t: &str| Value::Str(t.into());
+        assert!(p.action(48, &[s("[a]\r\nx=1\r\ny=2\r\n[b]\r\nz=hi\r\n"), Value::Int(0)], &fs));
+        assert!(p.action(0, &[s("a"), Value::Int(1)], &fs));
+        assert_eq!(p.expression(7, &[], &fs), Some(Value::Int(2)));
+        assert_eq!(p.condition(1, &[s("x")], Comparison::Equal, &fs), Some(true));
+        assert!(p.action(9, &[], &fs));
+        assert_eq!(p.condition(0, &[], Comparison::Equal, &fs), Some(false));
+        assert_eq!(p.expression(9, &[s("b"), s("z"), s("")], &fs), Some(s("hi")));
+        assert!(p.action(32, &[], &fs));
+        assert_eq!(p.expression(16, &[], &fs), Some(Value::Int(0)));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

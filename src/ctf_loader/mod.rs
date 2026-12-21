@@ -14,6 +14,7 @@ pub mod header;
 pub mod images;
 pub mod objects;
 pub mod old_inflate;
+pub mod plugins;
 pub mod properties;
 pub mod reader;
 pub mod sounds;

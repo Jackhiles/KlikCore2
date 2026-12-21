@@ -88,14 +88,21 @@ pub fn http_get(url: &str) -> Option<String> {
 
 impl Extension for Get {
     fn condition(&self, idx: usize, _: &[Value], _: Comparison, _: &SaveFs) -> Option<bool> {
-        if idx != 0 {
-            return None;
-        }
         self.poll();
-        Some(self.done_at.get() == Some(self.tick.get()))
+        match idx {
+            0 => Some(self.done_at.get() == Some(self.tick.get())),
+            1 => Some(self.pending.borrow().is_some()),
+            // Timeout: a request that fails stays pending, as when offline.
+            2 => Some(false),
+            _ => None,
+        }
     }
 
     fn action(&mut self, idx: usize, args: &[Value], _: &SaveFs) -> bool {
+        // 2-6: headers, user, password, timeout, user agent: not sent. (1, POST data, isn't done.)
+        if (2..=6).contains(&idx) {
+            return true;
+        }
         if idx != 0 {
             return false;
         }
@@ -110,9 +117,19 @@ impl Extension for Get {
         true
     }
 
-    fn expression(&self, idx: usize, _: &[Value], _: &SaveFs) -> Option<Value> {
+    fn expression(&self, idx: usize, args: &[Value], _: &SaveFs) -> Option<Value> {
         self.poll();
-        (idx == 0).then(|| Value::Str(self.content.borrow().clone()))
+        match idx {
+            0 => Some(Value::Str(self.content.borrow().clone())),
+            1 => {
+                let text = args.first().map(Value::as_string).unwrap_or_default();
+                let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+                Some(Value::Str(text.bytes().map(|b| if plain(b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()))
+            }
+            // Only successful replies are kept.
+            2 => Some(Value::Int(if self.done_at.get().is_some() { 200 } else { 0 })),
+            _ => None,
+        }
     }
 }
 

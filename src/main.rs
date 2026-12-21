@@ -163,6 +163,11 @@ struct Cli {
     #[arg(long)]
     probe: bool,
 
+    /// List what the game's plugins (.mfx) call their conditions, actions and expressions,
+    /// with their numbers and how often the game uses each (read as data; nothing is run).
+    #[arg(long)]
+    plugins: bool,
+
     /// With --headless: press a key (Windows VK code) at a tick, e.g. 100:13 for Enter; repeatable.
     #[arg(long, value_name = "TICK:VK")]
     press: Vec<String>,
@@ -352,6 +357,10 @@ fn main() -> Result<()> {
                 println!("{}", save_sync::status(&fs).line());
             }
         }
+        return Ok(());
+    }
+    if cli.plugins {
+        print!("{}", ctf_loader::plugins::report(&game));
         return Ok(());
     }
     if cli.probe {
@@ -637,6 +646,7 @@ fn run_probe(game: ctf_loader::GameData, save_dir: Option<PathBuf>) {
     use std::collections::BTreeMap;
     let frames = game.frames.len();
     let names: Vec<String> = game.frames.iter().map(|f| f.name.clone()).collect();
+    let plugins = ctf_loader::plugins::Plugins::read(&game);
     let save_dir = save_dir.unwrap_or_else(|| std::env::temp_dir().join(format!("klikcore-probe-{}", std::process::id())));
     let mut rt = runtime::Runtime::with_save_root(game, 0, Some(save_dir));
     rt.files.isolated = true;
@@ -668,7 +678,7 @@ fn run_probe(game: ctf_loader::GameData, save_dir: Option<PathBuf>) {
     for (k, (_, fr)) in &v {
         let list: Vec<String> = fr.iter().take(6).map(|f| format!("{f} \"{}\"", names[*f])).collect();
         let more = if fr.len() > 6 { format!(" +{}", fr.len() - 6) } else { String::new() };
-        println!("  {:3} frames  {k}  [{}{more}]", fr.len(), list.join(", "));
+        println!("  {:3} frames  {}  [{}{more}]", fr.len(), plugins.describe(k), list.join(", "));
     }
     for (f, m) in &crashed {
         println!("  PANIC in frame {f} \"{}\": {m}", names[*f]);

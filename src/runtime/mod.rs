@@ -242,6 +242,9 @@ pub struct Runtime {
     pub input_mouse: (f64, f64),
     /// The left button was held last tick / was let go this tick (touch extensions).
     mouse_was_down: bool,
+    /// The pointer moved since the last tick.
+    mouse_moved: bool,
+    last_mouse: (f64, f64),
     pub(crate) mouse_released: bool,
     rng: Cell<u64>,
     qualifiers: HashMap<u16, Vec<u16>>,
@@ -321,6 +324,17 @@ pub struct LayerFx {
     pub offset: [f32; 2],
 }
 
+/// Where the Layer object sends an object within its layer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Move {
+    Front,
+    Bottom,
+    Forward(usize),
+    Back(usize),
+    Above(usize),
+    Below(usize),
+}
+
 impl Default for LayerFx {
     fn default() -> Self {
         Self { visible: None, alpha: 255, rgb: [255; 3], offset: [0.0; 2] }
@@ -396,6 +410,8 @@ impl Runtime {
             audio: audio::AudioState::default(),
             input_mouse: (0.0, 0.0),
             mouse_was_down: false,
+            mouse_moved: false,
+            last_mouse: (0.0, 0.0),
             mouse_released: false,
             rng: Cell::new(0x2545_F491_4F6C_DD1D),
             qualifiers,
@@ -443,21 +459,48 @@ impl Runtime {
         self.layer_fx.get(&layer).copied().unwrap_or_default()
     }
 
-    /// Re-order the objects (not backdrops) so ones lower on screen are in front. They keep
-    /// the set of depths they had, so backdrops stay where they were.
-    pub(crate) fn sort_by_y(&mut self) {
+    /// Re-order the objects (not backdrops) from back to front by `key`. They keep the set
+    /// of depths they had, so backdrops stay where they were.
+    pub(crate) fn sort_z(&mut self, key: impl Fn(&Instance) -> f64) {
         let mut idx: Vec<usize> = (0..self.instances.len())
             .filter(|&i| !self.instances[i].destroyed && !self.instances[i].background)
             .collect();
-        let mut zs: Vec<i64> = idx.iter().map(|&i| self.instances[i].z).collect();
-        zs.sort_unstable();
         idx.sort_by(|&a, &b| {
             let (a, b) = (&self.instances[a], &self.instances[b]);
-            a.y.total_cmp(&b.y).then(a.z.cmp(&b.z))
+            key(a).total_cmp(&key(b)).then(a.z.cmp(&b.z))
         });
-        for (i, z) in idx.into_iter().zip(zs) {
+        self.assign_depths(&idx);
+    }
+
+    /// Give these objects (back to front) the depths they have between them, in order.
+    fn assign_depths(&mut self, order: &[usize]) {
+        let mut zs: Vec<i64> = order.iter().map(|&i| self.instances[i].z).collect();
+        zs.sort_unstable();
+        for (&i, z) in order.iter().zip(zs) {
             self.instances[i].z = z;
         }
+    }
+
+    /// Move object `i` among the objects of its layer.
+    pub(crate) fn reorder(&mut self, i: usize, to: Move) {
+        let layer = self.instances[i].layer;
+        let mut order: Vec<usize> = (0..self.instances.len())
+            .filter(|&k| !self.instances[k].destroyed && !self.instances[k].background && self.instances[k].layer == layer)
+            .collect();
+        order.sort_by_key(|&k| self.instances[k].z);
+        let Some(at) = order.iter().position(|&k| k == i) else { return };
+        order.remove(at);
+        let spot = |j: usize| order.iter().position(|&k| k == j);
+        let new = match to {
+            Move::Front => order.len(),
+            Move::Bottom => 0,
+            Move::Forward(n) => (at + n).min(order.len()),
+            Move::Back(n) => at.saturating_sub(n),
+            Move::Above(j) => spot(j).map_or(at, |k| k + 1),
+            Move::Below(j) => spot(j).unwrap_or(at),
+        };
+        order.insert(new, i);
+        self.assign_depths(&order);
     }
 
     /// The players' control keys, with no keys for players whose controls are ignored.
@@ -526,6 +569,12 @@ impl Runtime {
         self.frame_index = index.min(self.game.frames.len() - 1);
         self.frame_log.push(self.frame_index);
         self.remember_globals();
+        // "Play sounds over frames" off: sounds and music end with the frame. (The setting
+        // belongs to Fusion 2 / 2.5 games; older formats keep playing, as before.)
+        if self.game.header.sounds_stop_with_frame() && !self.game.old {
+            self.audio.stop_all();
+            self.audio.stop_music();
+        }
         self.instances.clear();
         self.layer_fx.clear();
         self.invalidate_index();
@@ -765,9 +814,11 @@ impl Runtime {
         let down = input.down.contains(&1);
         self.mouse_released = self.mouse_was_down && !down;
         self.mouse_was_down = down;
+        self.mouse_moved = std::mem::replace(&mut self.last_mouse, input.mouse) != input.mouse;
         {
             self.ext_shared.tick.set(self.ext_shared.tick.get() + 1);
             let mut keys = self.ext_shared.keys.borrow_mut();
+            self.ext_shared.keys_before.borrow_mut().clone_from(&keys);
             keys.clear();
             keys.extend(input.down.iter().copied());
         }
@@ -1683,7 +1734,7 @@ impl Runtime {
                 _ if inst.widget.is_some() => Visual::Widget(inst.widget.clone().expect("checked")),
                 _ if inst.blit.is_some() => {
                     let f = inst.blit.as_ref().expect("checked");
-                    Visual::Blit { w: f.w, h: f.h, image: f.image, cell_w: f.cell_w, cell_h: f.cell_h, cells: f.layout(&inst.text) }
+                    Visual::Blit { w: f.w, h: f.h, image: if f.recolor.is_empty() { f.image } else { self.recolored_handle(f.image, &f.recolor) }, cell_w: f.cell_w, cell_h: f.cell_h, cells: f.layout(&inst.text) }
                 }
                 (Visual::Image { .. }, ObjectKind::Active) if !inst.pasted => {
                     match inst.current_image(obj) {

@@ -780,22 +780,97 @@ impl Runtime {
             86 => p.vx = v,
             87 => p.vy = v,
             88 => p.max_vx = v,
-            89 => p.accel = v,
-            90 => p.decel = v,
-            91 => p.gravity = v,
-            92 => p.jump = v,
-            93 => p.max_vy = v,
-            94 => p.jump_hold = n,
+            89 => p.max_vy = v,
+            90 => p.accel = v,
+            91 => p.decel = v,
+            92 => p.gravity = v,
+            93 => p.jump = v,
+            94 => p.jump_hold = v,
             95 => p.step_up = n,
-            96 => {
-                p.hold_by_action = true;
-                p.hold_now = true;
-            }
+            96 => p.hold_now = true,
             97 => p.paused = true,
             98 => p.paused = false,
             99 => p.slope = n,
             100 => p.add_vx = v,
             101 => p.add_vy = v,
+            _ => return false,
+        }
+        true
+    }
+
+    /// Layer object actions (names and numbers are the plugin's own). Layers count from 1.
+    fn layer_action(&mut self, a: &Ace, sel: &Sel, cur: Option<(u16, usize)>) -> bool {
+        use super::Move;
+        let num = |rt: &Self, i: usize| rt.eval_param(a, i, sel, cur).as_f64();
+        // An object, by fixed value (80-91) or picked from the frame (96-105).
+        let object = |rt: &Self, i: usize| match Self::param_object(a, i) {
+            Some(oi) => rt.pick(oi, sel, cur),
+            None => {
+                let id = rt.eval_param(a, i, sel, cur).as_i32();
+                rt.instances.iter().position(|x| !x.destroyed && x.id as i32 == id)
+            }
+        };
+        match a.num {
+            80 | 81 | 84..=87 | 96 | 97 | 99..=102 => {
+                let Some(i) = object(self, 0) else { return true };
+                let steps = if a.params.len() > 1 { num(self, 1).max(0.0) as usize } else { 1 };
+                self.reorder(i, match a.num {
+                    80 | 96 | 86 | 101 => Move::Back(steps),
+                    81 | 97 | 87 | 102 => Move::Forward(steps),
+                    84 | 99 => Move::Front,
+                    _ => Move::Bottom,
+                });
+            }
+            82 | 98 | 89 | 90 | 103 | 104 => {
+                let (Some(i), Some(j)) = (object(self, 0), object(self, 1)) else { return true };
+                match a.num {
+                    82 | 98 => {
+                        let z = self.instances[i].z;
+                        self.instances[i].z = self.instances[j].z;
+                        self.instances[j].z = z;
+                    }
+                    89 | 103 => self.reorder(i, Move::Above(j)),
+                    _ => self.reorder(i, Move::Below(j)),
+                }
+            }
+            // Sorts. "Decreasing Y" puts objects lower on screen in front (seen in top-down
+            // games, which run it always); the others follow from it.
+            88 => self.sort_z(|i| -(i.z as f64)),
+            92 => self.sort_z(|i| -i.x),
+            93 => self.sort_z(|i| -i.y),
+            94 => self.sort_z(|i| i.x),
+            95 => self.sort_z(|i| i.y),
+            108..=117 | 126 | 127 | 130 | 131 => {
+                let named = matches!(a.num, 113..=117 | 130 | 131);
+                let layer = if named {
+                    let name = self.eval_param(a, 0, sel, cur).as_string();
+                    match self.layer_named(&name) {
+                        Some(l) => l,
+                        None => return true,
+                    }
+                } else {
+                    (num(self, 0) - 1.0).max(0.0) as usize
+                };
+                let v = if a.params.len() > 1 { num(self, 1) } else { 0.0 };
+                let v2 = if a.params.len() > 2 { num(self, 2) } else { 0.0 };
+                let fx = self.layer_fx.entry(layer).or_default();
+                match a.num {
+                    108 | 113 => fx.offset[0] = v as f32,
+                    109 | 114 => fx.offset[1] = v as f32,
+                    110 | 115 => fx.offset = [v as f32, v2 as f32],
+                    111 | 116 => fx.visible = Some(true),
+                    112 | 117 => fx.visible = Some(false),
+                    // Alpha-blending coefficient, as for objects: 0 opaque, 255 invisible.
+                    126 | 130 => fx.alpha = 255 - (v as i32).clamp(0, 255) as u8,
+                    _ => {
+                        let c = v as i64 as u32;
+                        fx.rgb = [c as u8, (c >> 8) as u8, (c >> 16) as u8];
+                    }
+                }
+            }
+            // The current layer (118 / 119) only matters to the level-number actions, which
+            // aren't done; a layer's shader parameters (125 / 129): shaders aren't run.
+            118 | 119 | 125 | 129 => {}
             _ => return false,
         }
         true
@@ -1361,6 +1436,11 @@ impl Runtime {
             if let Some(r) = self.pmo_condition(c, neg) {
                 return r;
             }
+        }
+        // Text Blitter: transparent (-81), text functions (-82), word wrapped (-83), multiline (-84).
+        if c.object_type >= 32 && (-84..=-81).contains(&c.num) && self.ace_owner_label(c.object_type).eq_ignore_ascii_case("ext:txtblt") {
+            let wrap = self.pick(oi, sel, None).and_then(|i| self.instances[i].blit.as_ref()).is_some_and(|f| f.wrap);
+            return (c.num != -83 || wrap) != neg;
         }
         if c.object_type >= 32 && c.num <= -81 && self.ace_owner_label(c.object_type).eq_ignore_ascii_case("ext:multipletouch") {
             return self.touch_condition(c, sel, input, neg);
@@ -2044,27 +2124,25 @@ impl Runtime {
         let cur = Some((a.object_info, idx));
         let kind = self.instances[idx].kind;
         if a.num >= 80 && matches!(self.instances[idx].visual, Visual::Effect { .. }) {
-            // Perspective object, inferred from use and the object's stored settings:
-            // 80 set zoom (verified); 81-84 pick the effect in stored order (panorama,
-            // perspective, sine wave, sine offset; 81 restores an object that starts as a
-            // panorama at the same zoom, 83 is followed by a wave count); 85 wave count,
-            // 86 offset; 87 / 88 horizontal / vertical; 89 / 90 magnify the left-top / right-bottom
-            // side (the stored pair of flags after the wave count). (81 is also what a game's office view
-            // switches to at start, and offices use the panorama effect.)
+            // Perspective object (names from the plugin's own menus): 80 zoom; the effect: 81
+            // panorama, 82 perspective, 83 sine wave, 96 sine offset (84 custom and 97 custom
+            // offset, shaped by a table set with 91, aren't drawn); 85 number of waves, 86
+            // offset; 87 / 88 horizontal / vertical; 89 / 90 magnify the left-top / right-bottom
+            // side; 94 / 95 resampling (smoothing) on / off.
             let value = matches!(a.num, 80 | 85 | 86).then(|| self.eval_param(a, 0, sel, cur).as_f64() as f32);
             let mut handled = true;
             if let Visual::Effect { params, .. } = &mut self.instances[idx].visual {
                 match a.num {
                     80 => params.zoom = value.unwrap_or(params.zoom),
-                    81..=84 => params.effect = (a.num - 81) as u8,
+                    81..=83 => params.effect = (a.num - 81) as u8,
                     85 => params.waves = value.unwrap_or(params.waves),
                     86 => params.offset = value.unwrap_or(params.offset),
-                    // Unverified (two office states in one game): kept as sine offset.
                     96 => params.effect = 3,
                     87 => params.vertical = false,
                     88 => params.vertical = true,
                     89 => params.reversed = true,
                     90 => params.reversed = false,
+                    94 | 95 => {}
                     _ => handled = false,
                 }
             }
@@ -2096,65 +2174,54 @@ impl Runtime {
             if label.eq_ignore_ascii_case("ext:platform") && self.pmo_action(a, sel, cur) {
                 return;
             }
-            // Layer object: sort the objects by Y, lower ones in front (95, no parameters;
-            // inferred: a top-down game runs it always, then sends floor objects to the back).
-            if label.eq_ignore_ascii_case("ext:layer") && a.num == 95 {
-                self.sort_by_y();
-                return;
-            }
-            // Layer object: show (116) / hide (117) a layer by name.
-            if label.eq_ignore_ascii_case("ext:layer") && matches!(a.num, 116 | 117) {
-                let name = self.eval_param(a, 0, sel, cur).as_string();
-                if let Some(layer) = self.layer_named(&name) {
-                    self.layer_fx.entry(layer).or_default().visible = Some(a.num == 116);
-                }
-                return;
-            }
-            // Layer object: show / hide a layer (31 / 32), its opacity (46) and tint (47), and
-            // its vertical offset (29: inferred from use, a background moved by a fixed amount
-            // once the player reaches part of a stage).
-            // Layers are numbered from 1, as in "move to layer".
-            // Layer object: set a layer's X offset (108; with 109 for Y, X first is inferred),
-            // and a layer shader parameter (129: shaders aren't run).
-            if label.eq_ignore_ascii_case("ext:layer") && a.num == 108 {
-                let layer = (self.param_i(a, 0, sel, cur) - 1).max(0) as usize;
-                let v = self.eval_param(a, 1, sel, cur).as_f64() as f32;
-                self.layer_fx.entry(layer).or_default().offset[0] = v;
-                return;
-            }
-            if label.eq_ignore_ascii_case("ext:layer") && a.num == 129 {
+            if label.eq_ignore_ascii_case("ext:layer") && self.layer_action(a, sel, cur) {
                 return;
             }
             // Mouse object: moving the real pointer (80 / 81) isn't done.
             if label.eq_ignore_ascii_case("ext:kcmouse") && matches!(a.num, 80 | 81) {
                 return;
             }
-            if label.eq_ignore_ascii_case("ext:layer") && matches!(a.num, 109 | 111 | 112 | 126 | 127) {
-                let layer = (self.param_i(a, 0, sel, cur) - 1).max(0) as usize;
-                let v = self.eval_param(a, 1, sel, cur).as_i32();
-                let fx = self.layer_fx.entry(layer).or_default();
-                match a.num {
-                    111 => fx.visible = Some(true),
-                    112 => fx.visible = Some(false),
-                    109 => fx.offset[1] = v as f32,
-                    // Alpha-blending coefficient, as for objects: 0 opaque, 255 invisible.
-                    126 => fx.alpha = 255 - v.clamp(0, 255) as u8,
-                    _ => fx.rgb = [(v & 255) as u8, ((v >> 8) & 255) as u8, ((v >> 16) & 255) as u8],
-                }
-                return;
-            }
-            // Text Blitter: set the text (80). 105 and 111 take no parameters and come right
-            // before or after a text change (a clear / redraw: the text is drawn each frame
-            // anyway). 130-132 are layout settings games set to all 0 or all 2 together; their
-            // meaning isn't known, so they don't change the layout.
+            // Text Blitter: the text (80 set, 129 append); 99-104 transparency and vertical
+            // text, 105-107 its text functions, 108-110 debug, 126-128 multiline: the text is
+            // always drawn transparent, across and on several lines.
             if self.instances[idx].blit.is_some() {
                 match a.num {
-                    80 => {
-                        self.instances[idx].text = self.eval_param(a, 0, sel, cur).as_string();
+                    80 | 129 => {
+                        let t = self.eval_param(a, 0, sel, cur).as_string();
+                        let text = &mut self.instances[idx].text;
+                        if a.num == 80 {
+                            text.clear();
+                        }
+                        text.push_str(&t);
                         return;
                     }
-                    105 | 111 | 130..=132 => return,
-                    _ => {}
+                    81..=83 => {
+                        let v = self.eval_param(a, 0, sel, cur).as_f64();
+                        let (x, y) = (self.instances[idx].x, self.instances[idx].y);
+                        let (x, y) = match a.num {
+                            81 => (v, self.eval_param(a, 1, sel, cur).as_f64()),
+                            82 => (v, y),
+                            _ => (x, v),
+                        };
+                        self.instances[idx].set_position(x, y);
+                        return;
+                    }
+                    87 => {
+                        let map = self.eval_param(a, 0, sel, cur).as_string();
+                        std::sync::Arc::make_mut(self.instances[idx].blit.as_mut().expect("checked")).set_map(&map);
+                        return;
+                    }
+                    99 | 103 | 105..=110 | 126 => return,
+                    n => {
+                        let arg = |i: usize| if a.params.len() > i { self.eval_param(a, i, sel, cur).as_f64() } else { 0.0 };
+                        let (v, v2) = (arg(0), arg(1));
+                        let inst = &mut self.instances[idx];
+                        let font = std::sync::Arc::make_mut(inst.blit.as_mut().expect("checked"));
+                        if font.action(n, v, v2) {
+                            inst.visual = Visual::Placeholder { w: font.w, h: font.h };
+                            return;
+                        }
+                    }
                 }
             }
             if (a.num == 104 || a.num == 108) && self.instances[idx].widget.as_ref().is_some_and(|w| w.kind == super::widgets::WidgetKind::Edit) {
@@ -2401,6 +2468,14 @@ impl Runtime {
                 self.instances[idx].anim.forced_frame = Some(f);
             }
             (_, 41) => self.instances[idx].anim.forced_frame = None,
+            // Set the directions an eight-direction movement may take.
+            (_, 45) => {
+                let mask = match a.params.first().map(|p| &p.value) {
+                    Some(Param::Int(m)) => *m as u32,
+                    _ => self.eval_param(a, 0, sel, cur).as_i32() as u32,
+                };
+                self.instances[idx].movement.allowed_dirs = Some(mask);
+            }
             (_, 49) => {
                 let i = self.param_index(a, 0, sel, cur);
                 let v = self.eval_param(a, 1, sel, cur).as_string();
@@ -2656,12 +2731,13 @@ impl Runtime {
             rt.filter(target, sel, neg, |rt, _, k| rt.instances[k].visible && rt.point_in(k, mx, my))
         };
         let r = match c.num {
-            // Touch N ended.
+            // Touch N is new (81), moved (85), or ended (82).
+            -81 => (input.clicked[0] || input.double_clicked[0]) && first(self, sel),
+            -85 => held && self.mouse_moved && first(self, sel),
             -82 => self.mouse_released && first(self, sel),
             // A new touch.
             -83 => input.clicked[0] || input.double_clicked[0],
-            // Any touch ended (no parameter; inferred: a game cancels a prompt with it when
-            // the press ends away from its button).
+            // Any touch ended.
             -84 => self.mouse_released,
             // Touch N is active.
             -86 => held && first(self, sel),

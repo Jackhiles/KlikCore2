@@ -424,7 +424,7 @@ impl Launcher {
                 }
                 if issue {
                     let title = url_encode(&format!("Problem in {}", e.title));
-                    let body = url_encode(&format!("What happens:\n\nWhat should happen:\n\n(Attach the report zip: {})\n\n{system}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+                    let body = url_encode(&format!("What happens:\n\nWhat should happen:\n\n(Attach the report zip: {})\n\n{}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), shorten(&system, 2500)));
                     open_url(&format!("https://github.com/Jackhiles/KlikCore2/issues/new?title={title}&body={body}"));
                 }
             }
@@ -1090,6 +1090,15 @@ pub(super) struct CompatBatch {
 
 /// Run every frame of a game for a while in a separate KlikCore process (so a crash can't
 /// take the launcher down) and read the result.
+/// `text` cut to about `max` bytes (a link can only be so long).
+fn shorten(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let end = (0..=max).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
+    format!("{}... (the rest is in about.txt in the zip)", &text[..end])
+}
+
 #[cfg(target_os = "android")]
 fn sweep(game: &Path) -> Option<super::meta::Compat> {
     // No separate processes on Android: load and run the game here (in the worker thread),

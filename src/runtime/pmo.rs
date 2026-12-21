@@ -3,10 +3,12 @@
 //! position, the events whose condition is "obstacle collision test" run straight away,
 //! and their "set obstacle overlap" action reports that the position is blocked.
 //!
-//! Inferred from how games use it and the object's stored settings (nine numbers, in
-//! order: max X speed, X acceleration, X deceleration, gravity, jump strength, max Y
-//! speed, jump hold, step up, slope correction). Speeds are hundredths of a pixel per
-//! tick; acceleration, deceleration and gravity add a tenth of their value per tick.
+//! Its numbers, names and units come from the plugin's own menus and settings dialog. The
+//! stored settings are nine numbers: maximum X and Y velocity, X acceleration, X
+//! deceleration, gravity, jump strength, jump hold strength (all "in 1/100th of a pixel
+//! per game frame"), then maximum step up and downhill slope correction in whole pixels.
+//! Each tick adds the acceleration / gravity to the velocity; while the game says "user is
+//! holding jump in the air", a rising object also gets the hold strength upwards.
 
 use super::Input;
 use super::Runtime;
@@ -16,12 +18,12 @@ pub(crate) struct Pmo {
     /// The object it moves.
     pub target: Option<u16>,
     pub max_vx: f64,
+    pub max_vy: f64,
     pub accel: f64,
     pub decel: f64,
     pub gravity: f64,
     pub jump: f64,
-    pub max_vy: f64,
-    pub jump_hold: u32,
+    pub jump_hold: f64,
     pub step_up: u32,
     pub slope: u32,
     pub vx: f64,
@@ -33,7 +35,6 @@ pub(crate) struct Pmo {
     pub right: bool,
     pub left: bool,
     pub jump_pressed: bool,
-    hold_left: u32,
     pub paused: bool,
     /// Set by "set obstacle overlap" during a collision test.
     pub overlap: bool,
@@ -43,16 +44,14 @@ pub(crate) struct Pmo {
     /// kept until set again.
     pub add_vx: f64,
     pub add_vy: f64,
-    /// The game holds its jumps itself with the "jump hold" action: once it has used it,
-    /// a jump only keeps rising on the ticks it asks to.
-    pub hold_by_action: bool,
+    /// "User is holding jump in the air" this tick.
     pub hold_now: bool,
 }
 
 impl Pmo {
     /// Read the stored settings: an 8-byte header, then 16-byte text fields.
     pub fn from_data(data: Option<&[u8]>) -> Self {
-        let mut n = [120.0, 800.0, 150.0, 150.0, 23.0, 400.0, 13.0, 4.0, 3.0];
+        let mut n = [150.0, 300.0, 8.0, 16.0, 20.0, 320.0, 12.0, 4.0, 3.0];
         if let Some(d) = data {
             for (i, f) in d.get(8..).unwrap_or(&[]).chunks(16).take(9).enumerate() {
                 let text: String = f.iter().take_while(|&&b| b != 0).map(|&b| b as char).collect();
@@ -63,12 +62,12 @@ impl Pmo {
         }
         Pmo {
             max_vx: n[0],
-            accel: n[1],
-            decel: n[2],
-            gravity: n[3],
-            jump: n[4],
-            max_vy: n[5],
-            jump_hold: n[6].max(0.0) as u32,
+            max_vy: n[1],
+            accel: n[2],
+            decel: n[3],
+            gravity: n[4],
+            jump: n[5],
+            jump_hold: n[6],
             step_up: n[7].max(0.0) as u32,
             slope: n[8].max(0.0) as u32,
             ..Default::default()
@@ -91,9 +90,9 @@ impl Pmo {
     fn steer(&mut self) {
         let dir = self.right as i32 - self.left as i32;
         if dir != 0 {
-            self.vx = (self.vx + dir as f64 * self.accel / 10.0).clamp(-self.max_vx, self.max_vx);
+            self.vx = (self.vx + dir as f64 * self.accel).clamp(-self.max_vx, self.max_vx);
         } else {
-            let d = self.decel / 10.0;
+            let d = self.decel;
             self.vx = if self.vx.abs() <= d { 0.0 } else { self.vx - d * self.vx.signum() };
         }
         // Over the maximum (it was lowered): slow down to it.
@@ -104,19 +103,14 @@ impl Pmo {
 
     fn fall(&mut self) {
         if self.jump_pressed && self.on_ground {
-            self.vy = -self.jump * 10.0;
+            // Gravity starts on the next tick: a game's 400-strength jump under gravity 23
+            // then rises 37 pixels, which with its step up of 4 clears its 40-pixel ledges.
+            self.vy = -self.jump;
             self.on_ground = false;
-            self.hold_left = self.jump_hold;
-        }
-        // The first ticks of a jump go up at full speed ("jump hold"): games have no
-        // separate "jump held" action, and their obstacles (40 pixels for a 40-pixel
-        // character) need the height.
-        if self.vy < 0.0 && self.hold_left > 0 && (!self.hold_by_action || self.hold_now) {
-            self.hold_left -= 1;
             return;
         }
-        self.hold_left = 0;
-        self.vy = (self.vy + self.gravity / 10.0).min(self.max_vy);
+        let hold = if self.hold_now && self.vy < 0.0 { self.jump_hold } else { 0.0 };
+        self.vy = (self.vy + self.gravity - hold).clamp(-self.max_vy.max(self.jump), self.max_vy);
     }
 }
 
@@ -279,8 +273,7 @@ impl Runtime {
     }
 
     /// Platform Movement object expressions: 80 / 81 X / Y velocity, 82-90 the settings in
-    /// the order they are stored (max X velocity, X acceleration, X deceleration, gravity,
-    /// jump strength, max Y velocity, jump hold height, step up, slope correction),
+    /// the order they are stored (see the top of this file),
     /// 91 / 92 the added X / Y velocity.
     pub(crate) fn pmo_expression(&self, oi: u16, num: i16) -> Option<f64> {
         let made;
@@ -299,12 +292,12 @@ impl Runtime {
             80 => p.vx,
             81 => p.vy,
             82 => p.max_vx,
-            83 => p.accel,
-            84 => p.decel,
-            85 => p.gravity,
-            86 => p.jump,
-            87 => p.max_vy,
-            88 => p.jump_hold as f64,
+            83 => p.max_vy,
+            84 => p.accel,
+            85 => p.decel,
+            86 => p.gravity,
+            87 => p.jump,
+            88 => p.jump_hold,
             89 => p.step_up as f64,
             90 => p.slope as f64,
             91 => p.add_vx,
@@ -327,7 +320,8 @@ mod tests {
             d.extend(f);
         }
         let p = Pmo::from_data(Some(&d));
-        assert_eq!((p.max_vx, p.jump, p.step_up, p.slope), (120.0, 23.0, 4, 3));
+        assert_eq!((p.max_vx, p.max_vy, p.accel, p.decel, p.gravity), (120.0, 800.0, 150.0, 150.0, 23.0));
+        assert_eq!((p.jump, p.jump_hold, p.step_up, p.slope), (400.0, 13.0, 4, 3));
     }
 
     #[test]
@@ -335,14 +329,32 @@ mod tests {
         let mut p = Pmo::from_data(None);
         p.right = true;
         p.steer();
-        assert_eq!(p.vx, 80.0);
-        p.steer();
-        assert_eq!(p.vx, 120.0);
+        assert_eq!(p.vx, 8.0);
+        for _ in 0..30 {
+            p.steer();
+        }
+        assert_eq!(p.vx, 150.0);
         p.right = false;
-        for _ in 0..8 {
+        for _ in 0..10 {
             p.steer();
         }
         assert_eq!(p.vx, 0.0);
+    }
+
+    /// How high a jump goes, in pixels.
+    fn jump_height(p: &mut Pmo, hold: bool) -> f64 {
+        p.on_ground = true;
+        p.jump_pressed = true;
+        p.fall();
+        p.jump_pressed = false;
+        let mut up = 0.0;
+        while p.vy < 0.0 {
+            assert!(p.jumping());
+            up -= p.vy / 100.0;
+            p.hold_now = hold;
+            p.fall();
+        }
+        up
     }
 
     #[test]
@@ -351,10 +363,15 @@ mod tests {
         p.jump_pressed = true;
         p.fall();
         assert!(p.vy > 0.0, "no jump in the air");
-        p.vy = 0.0;
-        p.on_ground = true;
-        p.fall();
-        assert_eq!(p.vy, -230.0);
-        assert!(p.jumping());
+    }
+
+    #[test]
+    fn holding_jump_goes_higher() {
+        let mut p = Pmo::from_data(None);
+        assert_eq!(jump_height(&mut p, false).round(), 27.0);
+        assert_eq!(jump_height(&mut p, true).round(), 66.0);
+        p.gravity = 23.0;
+        p.jump = 400.0;
+        assert_eq!(jump_height(&mut p, false).round(), 37.0);
     }
 }
