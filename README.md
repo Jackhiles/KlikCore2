@@ -25,6 +25,7 @@ cargo run --release -- path/to/game.ccn --extract out/
 | 7 | Perspective distortion effect (panorama, perspective, sine wave / offset) | done |
 | 8 | Multimedia Fusion 1.5 games (older compression, headers, objects, events, banks) | done |
 | 9 | Click & Create / The Games Factory games (`.cca` beside the runtime .exe; see `docs/cca-format.md`) | done: frames, objects (Active, text, counters, score, lives, backdrops), palette and 16-bit images, sounds, MIDI music and events run |
+| 10 | The game's own plugins (`.mfx`) run in a sandboxed x86 emulator | done for plugins that don't need Windows controls, DirectX, the network or Fusion's own drawing functions |
 | 9 | More extensions (Date & Time, Cursor), scenario regression tests, performance, audio pan / resume, more ink effects | done |
 
 ### What the loader reads today
@@ -43,7 +44,7 @@ The event interpreter runs each frame's event sheet at the game's frame rate:
 - **Conditions**: start of frame, always/never, compare two values, only-one-action-when-looping, run-once, repeat, restrict-for, chance, every X / timer comparisons, key pressed / held / any key, mouse click / in zone / over object / object clicked, player keys, overlap and collision, compare X/Y, alterable values and strings, counters and global values, flags, visibility, animation playing / finished / frame, object count, pick random, zones, playfield and window-border tests, groups and fast loops ("on loop").
 - **Actions**: set position / X / Y, create and shoot objects, destroy, show / hide, force and restore animation / frame / direction / speed, start / stop, reverse / bounce, look at, alterable values, strings and flags, counters, strings, semi-transparency, alpha and RGB coefficients, scale and angle, z-order and layers, global values / strings, groups, fast loops, frame jumps (next / previous / jump / restart / end), center display, frame background colour, timer, score / lives, cursor.
 - **Expressions**: arithmetic and string operators, about 60 system functions (Random, Str$, Val, Left$/Mid$/Right$, Min/Max, Sin/Cos/Atan2, Distance/Angle, LoopIndex, ...), and object, counter, timer, mouse and frame expressions.
-- **Movements**: Static, Bouncing Ball, 8 Directions (player 1 keys), Mouse, Path, Platform (walking, gravity, jumping, solid obstacles, jump-through platforms, small slopes), plus animation playback with speeds, looping and "back to" frames. "Stop" in a collision event moves an object back out of the obstacle.
+- **Movements**: Static, Bouncing Ball, 8 Directions, Race Car (each with its player's keys, acceleration and deceleration), Mouse, Path (with named nodes), Platform (walking, gravity, jumping, solid obstacles, jump-through platforms, small slopes), plus animation playback with speeds, looping and "back to" frames. "Stop" in a collision event moves an object back out of the obstacle.
 - **Collisions**: pixel-accurate (per-image alpha masks), with bounding boxes for "collision box" objects and scaled or rotated sprites. Backdrop obstacles and pasted backdrops answer "overlapping a backdrop".
 - **Transitions**: frame fade-in / fade-out with logic paused while they play: fade, door and band wipes, centre-out and scroll covers; other effects play as fades.
 - **Effects**: the Perspective object warps whatever is drawn beneath it (panorama, perspective, sine wave, sine offset) with a GPU shader. Ink effects: semi-transparency, tint / alpha coefficients, add, subtract, invert, and AND / OR / XOR approximated with multiply / screen / difference blending. Shader files (.fx) aren't run, but three common ones are drawn natively: FlipX (mirror), NewGlitch (jittering slices with a colour split) and CS_Flag (waving flag). "Replace colour" recolours an object's images where they're drawn.
@@ -55,7 +56,23 @@ The event interpreter runs each frame's event sheet at the game's frame rate:
 - **String objects**: their paragraph text, colour and alignment, with word wrap. Game data only names fonts (face, size, weight), so the runtime looks the face up among the system's installed fonts (Windows `Fonts` folders, common Linux / macOS folders) and falls back to a default font.
 
 ### Extensions and save files
-Extension objects (`.mfx` files) are reimplemented natively in `src/runtime/ext/`:
+A game carries the extension objects (plugins, `.mfx` files) it uses. KlikCore handles them in two ways:
+
+**Running the plugin itself.** An object KlikCore has no version of runs from the game's own plugin, on every system:
+`src/x86/` interprets its 32-bit x86 code and supplies the Windows functions plugins use. Its conditions, actions,
+expressions and the events it raises work as in the original. Plugins are sandboxed: their files go to the game's save
+folder, and there is no network, registry or access to other programs. Plugins that need Windows controls, DirectX,
+the network or the drawing functions inside Fusion's own `MMFS2.dll` can't run this way; the log, the compatibility
+check and problem reports say what was missing.
+- **Ini++ v1.5** runs from the plugin by default (KlikCore's version is the fallback): undo, search, merging and
+  encryption work, and its saves are the original's. Saves from older KlikCore versions are carried over.
+- `klikcore <GAME> --plugins` lists a game's plugins and the names and numbers of their features.
+- `KLIKCORE_PLUGINS=off` turns plugins off; a comma-separated list of names (`KLIKCORE_PLUGINS=kcini,layer`) runs those
+  from the plugin even though KlikCore has its own version. `KLIKCORE_PLUGIN_TRACE=1` prints the functions they call.
+- `tests/plugins.rs` compares KlikCore's versions with the plugins, for the games in `KLIKCORE_TEST_PLUGINS`
+  (paths separated by `;`).
+
+**Its own versions**, in `src/runtime/ext/`, which are faster and cover common plugins that can't run that way:
 - **Ini** (`kcini`): current file / group / item, set and get values and strings, delete items and groups. A file name without a folder lives in `%APPDATA%\MMFApplications\<name>`, as with the original object.
 - **Date & Time** (`kcclock`): reading the local date and time.
 - **Cursor** (`KcCursor`): using an Active object's image as the mouse pointer.
@@ -71,8 +88,7 @@ Extension objects (`.mfx` files) are reimplemented natively in `src/runtime/ext/
   acceleration, gravity, jump strength and hold, step-up and slope settings; the game's own "obstacle test" events
   decide what is solid. Walk left / right, jump, change the maximum speed, pause / resume, and the on-ground,
   jumping, falling and moving conditions are supported.
-- **Ini++ v1.5** (`INI++15`): load a file, set a value (group, item), read a value with a default; changes are saved
-  straight away. **Key Object** (`Key`): a key (by virtual-key code) is down.
+- **Key Object** (`Key`): a key (by virtual-key code) is down.
 - **File** (`kcfile`): file / folder exists, create a folder or an empty file (in the save sandbox), and the user's Documents folder.
 - **Joypad object** (`joystick`): reported as a connected controller with nothing pressed, which keeps such games'
   keyboard controls working; gamepads still work through KlikCore's own controller support.
@@ -99,7 +115,7 @@ Games write their files through a sandbox. Writes go to `%APPDATA%\KlikCore\<gam
 
 To move progress between KlikCore and the original game, open a game's **Settings** in the launcher and use the **Saves** row: *Use original game's saves* replaces KlikCore's copies with the original game's, *Copy to original game* does the reverse (each needs a second click). Whatever gets replaced or removed is first copied to `backups\<time>\` in the game's KlikCore folder. From the command line: `klikcore <GAME> --saves status|import|export`. The save manager knows a game's files from its KlikCore folder and from the original files the game has read (listed in `original-files.txt`).
 
-Anything not implemented yet is counted rather than crashing: see the HUD or `--headless`. Extension objects (`ext:...`) are the most common gap.
+Anything not implemented yet is counted rather than crashing: see the HUD or `--headless`. Extension objects (`ext:...`) are the most common gap; they are listed by the plugin's own names for them.
 
 ### Getting started
 Run `build.cmd` (Windows) or `./build.sh` (Linux / Steam Deck). It builds KlikCore and puts **`KlikCore.exe`**
@@ -107,17 +123,31 @@ Run `build.cmd` (Windows) or `./build.sh` (Linux / Steam Deck). It builds KlikCo
 fine. (`cargo build --release` alone leaves the program in `target/release/`.)
 
 ### Launcher
-Run `klikcore` without a game to open the launcher: a grid of game covers with the selected game's details beside it.
+Run `klikcore` without a game to open the launcher. The sidebar (icons only in smaller windows, a bar at the bottom on
+phones) leads to:
+- **Home**: the game to go on with, recent, favourite and not yet played games, and the week's play.
+- **Library**: every game as covers or as a list, with search, sorting and filters.
+- **A game's page** (click its cover): play time by day, its compatibility and any missing features, its plugins and
+  how each runs (built in, from the game, not supported), screenshots and versions.
+- **Activity**, **Steam games**, **Settings**, and **More** (devices, tests, the data folder and so on).
+
 Covers and banners come from Steam's library artwork when the game is a Steam game, otherwise they are generated from
 the game's own images (cached in `%APPDATA%\KlikCore\art\`; *Refresh artwork* in a game's menu makes them again).
-Type to search; arrow keys / D-pad move, Enter / A plays, Y opens settings. **+ Add** adds a game file, a folder of
-games (also `klikcore --add FILE_OR_FOLDER`) or Steam games; the **...** menu has Steam games, the play log and the data
-folder. A game's own **...** menu has Add to Steam, Desktop shortcut (also `klikcore GAME --shortcut`), Mods folder,
-Open game folder and Remove from library (the files are untouched). Double-click a cover to play. When a game runs another program (launchers that start the real game), a Clickteam game opens in a new KlikCore window; on Windows other programs start as they would with the original runtime. Only one copy
-of a game runs at a time, and while a game started from the launcher is running, the launcher ignores the controller.
-`KLIKCORE_LAUNCHER_SHOT=file.png` saves the launcher window once artwork has loaded and exits (for testing; `KLIKCORE_LAUNCHER_PAGE=settings|steam|log|devices|app|tests|screenshots|report|collections|whatsnew` opens a page first, `KLIKCORE_LAUNCHER_SELECT=N` selects a game, `KLIKCORE_LAUNCHER_SCROLL=PX` scrolls the page, `KLIKCORE_LAUNCHER_RUN_TESTS=1` runs the tests page's scenarios).
+Double-click a cover to play; right-click it for its menu: Add to Steam, Desktop shortcut (also `klikcore GAME
+--shortcut`), Mods folder, Open game folder and Remove from library (the files are untouched). **Add games** adds a game
+file, a folder of games (also `klikcore --add FILE_OR_FOLDER`) or Steam games. Arrow keys or a controller reach
+everything: Enter / A selects, B goes back, X plays, Y opens a game's settings, LB / RB switch pages.
 
-**Library tools.** Chips above the covers sort the library (recently played, name, most played) and filter it
+When a game runs another program (launchers that start the real game), a Clickteam game opens in a new KlikCore window; on Windows other programs start as they would with the original runtime. Only one copy
+of a game runs at a time, and while a game started from the launcher is running, the launcher ignores the controller.
+
+For testing, `KLIKCORE_LAUNCHER_SHOT=file.png` saves the launcher window once artwork has loaded and exits. With it:
+`KLIKCORE_LAUNCHER_PAGE=library|game|settings|steam|log|devices|app|tests|screenshots|report|collections|whatsnew` opens a page first,
+`KLIKCORE_LAUNCHER_SELECT=N` selects a game, `KLIKCORE_LAUNCHER_SCROLL=PX` scrolls, `KLIKCORE_LAUNCHER_SIZE=WxH` sets the
+window size, `KLIKCORE_LAUNCHER_STEPS=d,d,r,a` presses controller buttons (`l r u d a b y lb rb`), and
+`KLIKCORE_LAUNCHER_RUN_TESTS=1` runs the tests page's scenarios.
+
+**Library tools.** The bar above the covers sorts the library (recently played, name, most played) and filters it
 (favourites, Steam games, or one of your collections); favourites always come first. Star a game on its cover or in its
 menu; *Collections...* puts it into collections of your own. *Check compatibility* (or **Check** beside a game) runs
 every frame of the game for a few seconds in a separate KlikCore process and marks the cover **Runs** or **Partial: N**
@@ -248,8 +278,7 @@ preferred over the real one. Steam's default gamepad layout works as is, and a l
 
 Remap buttons in the game's settings file (`%APPDATA%\KlikCore\settings\<game>.ini`) with lines like `pad_south=32`
 (button: `south east west north start select lb rb lt rt l3 r3 up down left right`; value: a Windows key code,
-`click`, `rclick` or `none`). The launcher itself works with a controller too: up / down to pick a game, A to play,
-Y for its settings, B to close a panel.
+`click`, `rclick` or `none`). The launcher itself works with a controller too (see *Launcher*).
 
 ### Mods (replacement packs)
 Images and sounds can be replaced without touching the game. Each game has a mods folder,
@@ -342,7 +371,8 @@ game ../games/My Game.exe
 press 50 13            # Enter at tick 50
 click 400 320 240      # left-click at window position (320, 240) at tick 400 (also `mouse`, `rclick`, `hold`; `dclick` completes a double click)
 run 900
-expect_frame title     # by name or index; also expect_visited, expect_save, expect_no_unimplemented
+expect_frame title     # by name or index; also expect_visited, expect_save, expect_no_unimplemented,
+                       # expect_playing "music" / expect_silent "music" (a sound by name)
 expect "door" value 0 = 1   # object state: counter | value N | x | y | visible
 set "door" @2 x 300    # put an object into a state: counter | value N | x | y | visible (@N: one instance)
 global 3 10            # set global value 3; expect_global 3 >= 10 checks one
@@ -387,6 +417,7 @@ klikcore <GAME> --sweep N               run every frame N ticks and list unsuppo
 klikcore <GAME> --saves status         list save files (import / export copy them; backups kept)
 klikcore <GAME> --probe                 try every condition / action / expression of every frame once
                                         and list the unsupported ones with the frames that use them
+klikcore <GAME> --plugins               list its plugins and their features
 klikcore <GAME> --dump-events N         print frame N's event sheet
 klikcore --scenario FILE_OR_DIR         run regression scenarios
 klikcore <GAME> --screenshot DIR --script FILE   play a scripted input file, saving a PNG at each `shot TICK name.png`
@@ -423,8 +454,11 @@ src/runtime/      object runtime + event interpreter (no rendering deps)
   audio.rs        logical sample / channel playback state
   files.rs        sandboxed save-file access
   save_sync.rs    save manager: import / export between KlikCore and the original game
-  ext/            native extension implementations (ini.rs, gsx.rs, clock.rs)
+  ext/            KlikCore's own versions of extension objects
+  plugin.rs       host for the game's own plugins; plugin_events.rs connects them to events
   scenario.rs     scripted regression scenarios
+src/x86/          x86 emulator and the Windows functions plugins use
+src/launcher/     the launcher (shell, home, library, game page, settings)
 src/audio.rs      decoding any bank sound, streamed block by block (symphonia), and resampling
 src/render/       Macroquad window: input mapping, drawing, debug HUD
   text.rs         system font lookup, word wrap, alignment
