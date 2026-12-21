@@ -13,6 +13,7 @@ use super::instance::{angle_to_dir, dir_from_mask, dir_to_angle};
 use super::value::Value;
 use super::{FrameChange, Runtime};
 use crate::ctf_loader::events::{position_flags, Ace, Comparison, EventGroup, Param, Position};
+use crate::ctf_loader::properties::MovementKind;
 use crate::ctf_loader::{ObjectKind, ObjectProperties};
 use crate::render::scene::Visual;
 use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -1062,11 +1063,11 @@ impl Runtime {
                     && events.groups[gi].conditions.iter().any(|c| c.object_type >= 0 && c.num == -41 && matches!(c.params.first().map(|p| &p.value), Some(Param::Short(n)) if *n == id))
             })
             .collect();
-        for idx in targets {
+        for (turn, idx) in targets.into_iter().enumerate() {
             if self.instances.get(idx).is_none_or(|i| i.destroyed) {
                 continue;
             }
-            self.for_each.push((id, idx));
+            self.for_each.push((id, idx, turn as i32));
             for &gi in &wanted {
                 if !ix.parents[gi].iter().all(|&g| self.group_enabled(g)) {
                     continue;
@@ -1090,6 +1091,28 @@ impl Runtime {
     pub(crate) fn instance_number(&self, oi: u16, idx: usize) -> i32 {
         let me = self.instances[idx].placement;
         self.instances_of(oi).iter().filter(|&&i| self.instances[i].placement < me).count() as i32
+    }
+
+    pub(crate) fn movement_kind(&self, idx: usize) -> Option<&crate::ctf_loader::properties::MovementKind> {
+        let inst = &self.instances[idx];
+        match &self.game.object(inst.oi)?.props {
+            ObjectProperties::Common(c) => c.movements.get(inst.movement.index).map(|m| &m.kind),
+            _ => None,
+        }
+    }
+
+    /// An object's acceleration (or deceleration), as set by the game or its movement.
+    pub(crate) fn movement_rate(&self, idx: usize, up: bool) -> f64 {
+        use crate::ctf_loader::properties::MovementKind as M;
+        let m = &self.instances[idx].movement;
+        let own = match self.movement_kind(idx) {
+            Some(M::Race { acceleration, deceleration, .. } | M::EightDirections { acceleration, deceleration, .. } | M::Platform { acceleration, deceleration, .. }) => {
+                if up { *acceleration } else { *deceleration }
+            }
+            Some(M::Ball { deceleration, .. }) if !up => *deceleration,
+            _ => 0,
+        };
+        if up { m.acceleration } else { m.deceleration }.unwrap_or(own as f64)
     }
 
     /// Run the child events of parent `parent` (if it is one), in order, each able to take
@@ -1570,7 +1593,7 @@ impl Runtime {
             // "On each one of the object" in for each loop N (see run_for_each).
             -41 => {
                 let Some(Param::Short(id)) = c.params.first().map(|p| &p.value) else { return false };
-                let Some(&(_, idx)) = self.for_each.iter().rev().find(|(n, _)| n == id) else { return neg };
+                let Some(&(_, idx, _)) = self.for_each.iter().rev().find(|(n, ..)| n == id) else { return neg };
                 let owned = self.candidates(oi, sel).contains(&idx);
                 if owned != neg {
                     if owned {
@@ -1631,7 +1654,19 @@ impl Runtime {
                 let p = if c.num == -16 { inst.y } else { inst.x };
                 Value::Int(p as i32).compare(cmp, &v)
             }),
-            -20 => self.filter(oi, sel, neg, |_, _, _| false),
+            // Compare the acceleration / deceleration.
+            -18 | -19 => self.filter(oi, sel, neg, |rt, s, i| {
+                let (cmp, v) = rt.param_cmp(c, 0, s, cur(i));
+                Value::Int(rt.movement_rate(i, c.num == -18) as i32).compare(cmp, &v)
+            }),
+            // Arrived at a node of its path; with a name (-35), at that one.
+            -20 => self.filter(oi, sel, neg, |rt, _, i| rt.instances[i].movement.node_reached.is_some()),
+            -35 => self.filter(oi, sel, neg, |rt, s, i| {
+                let inst = &rt.instances[i];
+                let Some(at) = inst.movement.node_reached else { return false };
+                let name = rt.eval_param(c, 0, s, cur(i)).as_string();
+                rt.game.object(inst.oi).and_then(|o| super::instance::path_node(o, inst.movement.index, &name)) == Some(at)
+            }),
             -22 => {
                 let d = self.eval_param(c, 0, sel, None).as_f64();
                 let (sx, sy) = self.scroll;
@@ -2497,6 +2532,33 @@ impl Runtime {
                 self.instances[idx].anim.forced_frame = Some(f);
             }
             (_, 41) => self.instances[idx].anim.forced_frame = None,
+            (_, 42) => self.instances[idx].movement.acceleration = Some(self.eval_param(a, 0, sel, cur).as_f64()),
+            (_, 43) => self.instances[idx].movement.deceleration = Some(self.eval_param(a, 0, sel, cur).as_f64()),
+            (_, 44) => self.instances[idx].movement.rotation_speed = Some(self.eval_param(a, 0, sel, cur).as_f64()),
+            (_, 47) => self.instances[idx].movement.gravity = Some(self.eval_param(a, 0, sel, cur).as_f64()),
+            // Path: carry on from a named node (46), or go to it and carry on from there (48).
+            (_, 46) | (_, 48) => {
+                let name = self.eval_param(a, 0, sel, cur).as_string();
+                let inst = &self.instances[idx];
+                let Some(obj) = self.game.object(inst.oi) else { return };
+                let Some(node) = super::instance::path_node(obj, inst.movement.index, &name) else { return };
+                let offset = match &obj.props {
+                    ObjectProperties::Common(c) => match c.movements.get(inst.movement.index).map(|m| &m.kind) {
+                        Some(MovementKind::Path { steps, .. }) => {
+                            steps[..node].iter().fold((0.0, 0.0), |(x, y), s| (x + s.dx as f64, y + s.dy as f64))
+                        }
+                        _ => return,
+                    },
+                    _ => return,
+                };
+                let inst = &mut self.instances[idx];
+                if a.num == 48 {
+                    inst.x = inst.movement.start.0 + offset.0;
+                    inst.y = inst.movement.start.1 + offset.1;
+                }
+                let m = &mut inst.movement;
+                (m.step, m.step_progress, m.pause_ticks, m.path_finished) = (node, 0.0, 0, false);
+            }
             // Set the directions an eight-direction movement may take.
             (_, 45) => {
                 let mask = match a.params.first().map(|p| &p.value) {
@@ -2609,6 +2671,9 @@ impl Runtime {
                         m.step = 0;
                         m.step_progress = 0.0;
                         m.path_finished = false;
+                        m.reversed = false;
+                        // The new movement has its own.
+                        (m.acceleration, m.deceleration, m.rotation_speed, m.gravity) = (None, None, None, None);
                     }
                 }
             }

@@ -69,7 +69,17 @@ pub struct MoveState {
     /// The speed before "stop", which "start" resumes at.
     pub resume_speed: Option<f64>,
     pub reversed: bool,
+    /// Set by actions in place of the movement's own acceleration, deceleration, turning
+    /// speed (race car) and gravity (platform).
+    pub acceleration: Option<f64>,
+    pub deceleration: Option<f64>,
+    pub rotation_speed: Option<f64>,
+    pub gravity: Option<f64>,
+    /// Part of a turn not yet made (race car).
+    pub turn: f64,
     // Path movement.
+    /// The node (0-based) the object arrived at this tick.
+    pub node_reached: Option<usize>,
     pub step: usize,
     pub step_progress: f64,
     pub pause_ticks: u32,
@@ -462,9 +472,31 @@ impl Instance {
         self.y += dy;
     }
 
+    /// Bring the speed towards `target` by the movement's acceleration or deceleration
+    /// (0-100). At 100 it changes at once; the scale below that is inferred.
+    fn change_speed(&mut self, target: f64, acceleration: i16, deceleration: i16) {
+        let mv = &mut self.movement;
+        let up = target > mv.speed;
+        let a = if up { mv.acceleration.unwrap_or(acceleration as f64) } else { mv.deceleration.unwrap_or(deceleration as f64) };
+        let a = a.max(1.0);
+        let step = if a >= 100.0 { f64::INFINITY } else { a / 15.0 / (1.0 - a / 100.0) };
+        mv.speed = if up { (mv.speed + step).min(target) } else { (mv.speed - step).max(target) };
+    }
+
+    /// Go on in the current direction (backwards when reversing) at the current speed.
+    fn advance(&mut self) {
+        let s = self.current_speed() * SPEED_TO_PIXELS;
+        if s > 0.0 {
+            let s = if self.movement.reversed { -s } else { s };
+            let a = dir_to_angle(self.direction());
+            self.shift(a.cos() * s, -a.sin() * s);
+        }
+    }
+
     /// Advance the object's movement by one tick.
     /// `controls`: the four players' controls (a movement follows its own player's).
     pub fn update_movement(&mut self, obj: &ObjectInfo, input: &Input, controls: &[PlayerControls; 4]) {
+        self.movement.node_reached = None;
         let ObjectProperties::Common(c) = &obj.props else {
             return;
         };
@@ -490,7 +522,7 @@ impl Instance {
                 }
             }
             MovementKind::EightDirections {
-                speed, directions, ..
+                speed, acceleration, deceleration, directions, ..
             } => {
                 if self.movement.stopped {
                     return;
@@ -499,21 +531,40 @@ impl Instance {
                 let k = &controls[(m.player.max(1) as usize - 1).min(3)].keys;
                 let dx = input.down.contains(&k[3]) as i32 - input.down.contains(&k[2]) as i32;
                 let dy = input.down.contains(&k[1]) as i32 - input.down.contains(&k[0]) as i32;
-                if dx == 0 && dy == 0 {
-                    self.movement.speed = 0.0;
-                    return;
-                }
                 let dir = angle_to_dir(dx as f64, dy as f64);
                 let directions = self.movement.allowed_dirs.unwrap_or(*directions);
-                if directions != 0 && directions & (1 << dir) == 0 {
-                    self.movement.speed = 0.0;
+                let pushed = (dx != 0 || dy != 0) && (directions == 0 || directions & (1 << dir) != 0);
+                if pushed {
+                    self.anim.dir = dir;
+                }
+                self.change_speed(if pushed { *speed as f64 } else { 0.0 }, *acceleration, *deceleration);
+                self.advance();
+            }
+            // Up speeds up, down brakes (then reverses, if the movement allows it), left and
+            // right turn. How far a turning speed turns in a tick is inferred.
+            MovementKind::Race { speed, acceleration, deceleration, rotation_speed, reverse, .. } => {
+                if self.movement.stopped {
                     return;
                 }
-                self.anim.dir = dir;
-                self.movement.speed = *speed as f64;
-                let s = self.current_speed() * SPEED_TO_PIXELS;
-                let a = dir_to_angle(dir);
-                self.shift(a.cos() * s, -a.sin() * s);
+                let k = &controls[(m.player.max(1) as usize - 1).min(3)].keys;
+                let held = |i: usize| input.down.contains(&k[i]);
+                let turn = held(2) as i32 - held(3) as i32;
+                if turn == 0 {
+                    self.movement.turn = 0.0;
+                } else {
+                    let r = self.movement.rotation_speed.unwrap_or(*rotation_speed as f64).clamp(0.0, 100.0);
+                    self.movement.turn += turn as f64 * r / 100.0;
+                    let whole = self.movement.turn.trunc();
+                    self.movement.turn -= whole;
+                    self.anim.dir = (self.anim.dir as i32 + whole as i32).rem_euclid(32) as usize;
+                }
+                let (up, down) = (held(0), held(1));
+                if self.movement.speed == 0.0 {
+                    self.movement.reversed = down && !up && *reverse != 0;
+                }
+                let ahead = if self.movement.reversed { down && !up } else { up && !down };
+                self.change_speed(if ahead { *speed as f64 } else { 0.0 }, *acceleration, *deceleration);
+                self.advance();
             }
             // Follows the pointer's frame position (updated when the pointer moves, see
             // the viewer), within its area around where it started.
@@ -554,6 +605,8 @@ impl Instance {
                 self.movement.step_progress += d;
                 if self.movement.step_progress >= len - 1e-6 {
                     self.movement.step_progress = 0.0;
+                    // Node N is where step N starts; the end of the last one is node n.
+                    self.movement.node_reached = Some(if self.movement.reversed { idx } else { idx + 1 });
                     self.movement.pause_ticks = (step.pause.max(0) as u32) * 60 / 1000;
                     let n = steps.len();
                     let last = if self.movement.reversed {
@@ -582,6 +635,15 @@ impl Instance {
             }
             _ => {}
         }
+    }
+}
+
+/// The named node of a path: the step that starts there.
+pub(crate) fn path_node(obj: &ObjectInfo, movement: usize, name: &str) -> Option<usize> {
+    let ObjectProperties::Common(c) = &obj.props else { return None };
+    match &c.movements.get(movement)?.kind {
+        MovementKind::Path { steps, .. } => steps.iter().position(|s| !s.name.is_empty() && s.name.eq_ignore_ascii_case(name)),
+        _ => None,
     }
 }
 
@@ -685,5 +747,107 @@ pub fn bounds(g: &GameData, inst: &Instance, obj: &ObjectInfo) -> (f64, f64, f64
         | Visual::Blit { w, h, .. }
         | Visual::Effect { w, h, .. } => (inst.x, inst.y, *w as f64, *h as f64),
         Visual::Glyphs { .. } => (inst.x, inst.y, 1.0, 1.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ctf_loader::properties::{Movement, PathStep};
+
+    fn moving(kind: MovementKind) -> (ObjectInfo, Instance) {
+        let common = ObjectCommon {
+            movements: vec![Movement { player: 1, kind, moving_at_start: true, direction_at_start: 1 }],
+            ..Default::default()
+        };
+        let obj = ObjectInfo {
+            handle: 0,
+            type_id: 2,
+            kind: ObjectKind::Active,
+            name: "Car".into(),
+            flags: 0,
+            ink_effect: 0,
+            ink_effect_param: 0,
+            properties: None,
+            props: ObjectProperties::Common(Box::new(common)),
+        };
+        let inst = Instance::new(1, &obj, 100.0, 100.0, 0, 0);
+        (obj, inst)
+    }
+
+    fn controls() -> [PlayerControls; 4] {
+        // Up, down, left, right.
+        std::array::from_fn(|_| PlayerControls { control_type: 4, keys: [38, 40, 37, 39, 16, 17, 0, 0] })
+    }
+
+    fn hold(keys: &[u16]) -> Input {
+        Input { down: keys.iter().copied().collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn eight_directions_speed_up_and_coast_to_a_stop() {
+        let make = |a| moving(MovementKind::EightDirections { speed: 40, acceleration: a, deceleration: a, bounce: 0, directions: u32::MAX });
+        let (obj, mut i) = make(50);
+        i.update_movement(&obj, &hold(&[39]), &controls());
+        assert!(i.current_speed() > 0.0 && i.current_speed() < 40.0);
+        for _ in 0..60 {
+            i.update_movement(&obj, &hold(&[39]), &controls());
+        }
+        assert_eq!(i.current_speed(), 40.0);
+        let x = i.x;
+        i.update_movement(&obj, &hold(&[]), &controls());
+        assert!(i.x > x && i.current_speed() < 40.0, "it slows down, it doesn't stop dead");
+        for _ in 0..60 {
+            i.update_movement(&obj, &hold(&[]), &controls());
+        }
+        assert_eq!((i.current_speed(), i.y), (0.0, 100.0));
+        // At 100 it is at full speed, and stopped, at once.
+        let (obj, mut i) = make(100);
+        i.update_movement(&obj, &hold(&[39]), &controls());
+        assert_eq!((i.x, i.current_speed()), (105.0, 40.0));
+        i.update_movement(&obj, &hold(&[]), &controls());
+        assert_eq!((i.x, i.current_speed()), (105.0, 0.0));
+    }
+
+    #[test]
+    fn race_cars_turn_drive_and_reverse() {
+        let make = |reverse| moving(MovementKind::Race { speed: 40, acceleration: 100, deceleration: 100, rotation_speed: 100, bounce: 0, angles: 3, reverse });
+        let (obj, mut i) = make(1);
+        i.update_movement(&obj, &hold(&[38]), &controls());
+        assert_eq!((i.x, i.y), (105.0, 100.0));
+        for _ in 0..8 {
+            i.update_movement(&obj, &hold(&[37]), &controls());
+        }
+        assert_eq!((i.direction(), i.x), (8, 105.0), "a quarter turn to the left, on the spot");
+        i.update_movement(&obj, &hold(&[38]), &controls());
+        assert!((i.y - 95.0).abs() < 1e-9);
+        i.update_movement(&obj, &hold(&[]), &controls());
+        i.update_movement(&obj, &hold(&[40]), &controls());
+        assert!((i.y - 100.0).abs() < 1e-9);
+        let (obj, mut i) = make(0);
+        i.update_movement(&obj, &hold(&[40]), &controls());
+        assert_eq!(i.x, 100.0, "this one can't reverse");
+    }
+
+    #[test]
+    fn paths_report_their_nodes() {
+        let step = |name: &str| PathStep { speed: 80, direction: 0, dx: 20, dy: 0, length: 20, pause: 0, name: name.into() };
+        let (obj, mut i) = moving(MovementKind::Path {
+            min_speed: 0,
+            max_speed: 80,
+            looping: false,
+            reposition_at_end: false,
+            reverse_at_end: false,
+            steps: vec![step(""), step("door"), step("")],
+        });
+        assert_eq!(path_node(&obj, 0, "Door"), Some(1));
+        assert_eq!(path_node(&obj, 0, ""), None);
+        let seen: Vec<_> = (0..8)
+            .map(|_| {
+                i.update_movement(&obj, &hold(&[]), &controls());
+                i.movement.node_reached
+            })
+            .collect();
+        assert_eq!(seen, [None, Some(1), None, Some(2), None, Some(3), None, None]);
     }
 }

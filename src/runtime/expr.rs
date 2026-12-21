@@ -438,6 +438,15 @@ impl<'a> Eval<'a> {
             (_, 11) => Value::Int(inst.x as i32),
             (_, 2) => Value::Int(inst.anim.forced_frame.unwrap_or(inst.anim.frame) as i32),
             (_, 3) => Value::Int(inst.current_speed() as i32),
+            (_, 4) => Value::Int(rt.movement_rate(idx, true) as i32),
+            (_, 5) => Value::Int(rt.movement_rate(idx, false) as i32),
+            (_, 24) => Value::Int(inst.movement.gravity.unwrap_or_else(|| match rt.movement_kind(idx) {
+                Some(crate::ctf_loader::properties::MovementKind::Platform { gravity, .. }) => *gravity as f64,
+                _ => 0.0,
+            }) as i32),
+            // Which turn of the "for each" loop over this object is running (from 0).
+            (_, 34) => Value::Int(rt.for_each.iter().rev().find(|(_, i, _)| rt.instances[*i].oi == inst.oi).map_or(0, |f| f.2)),
+            (_, 44) => Value::Str(rt.game.object(inst.oi).map(|o| o.name.clone()).unwrap_or_default()),
             (_, 6) => Value::Int(inst.direction() as i32),
             (_, 7) => Value::Int(b().0 as i32),
             (_, 8) => Value::Int((b().0 + b().2) as i32),

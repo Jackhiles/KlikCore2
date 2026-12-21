@@ -316,7 +316,7 @@ pub struct Runtime {
     child_sel: Vec<events::Sel>,
     child_break: bool,
     /// "For each" loops running: (loop number, the instance this pass is for), innermost last.
-    for_each: Vec<(i16, usize)>,
+    for_each: Vec<(i16, usize, i32)>,
     /// The game asked for fullscreen (true) or a window (false); the viewer applies it.
     pub fullscreen_request: Option<bool>,
     /// The frame's colour tint (RGB, 255 = none), multiplied into everything drawn.
@@ -874,9 +874,8 @@ impl Runtime {
             }
         }
         let all_controls = self.effective_controls();
-        let controls = all_controls[0].clone();
         let motion = self.motion_snapshot();
-        self.update_platforms(input, &controls);
+        self.update_platforms(input, &all_controls);
         if !self.pmo.is_empty() {
             self.update_pmo(input);
         }
@@ -1074,7 +1073,7 @@ impl Runtime {
     fn update_platforms(
         &mut self,
         input: &Input,
-        controls: &crate::ctf_loader::header::PlayerControls,
+        controls: &[crate::ctf_loader::header::PlayerControls; 4],
     ) {
         use crate::ctf_loader::properties::{anim, MovementKind};
         self.platformers.clear();
@@ -1105,7 +1104,7 @@ impl Runtime {
             };
             self.platformers.insert(inst.id);
             let stopped = inst.movement.stopped;
-            let k = &controls.keys;
+            let k = &controls[(m.player.max(1) as usize - 1).min(3)].keys;
             let (left, right) = (input.down.contains(&k[2]), input.down.contains(&k[3]));
             let jump_key = match control {
                 1 => Some(k[0]),
@@ -1124,10 +1123,10 @@ impl Runtime {
             };
             let mut vx = inst.movement.vx;
             if dir != 0.0 {
-                vx += dir * max * (acceleration.max(1) as f64 / 100.0);
+                vx += dir * max * (inst.movement.acceleration.unwrap_or(acceleration as f64).max(1.0) / 100.0);
                 vx = vx.clamp(-max, max);
             } else {
-                let dec = max * (deceleration.max(1) as f64 / 100.0);
+                let dec = max * (inst.movement.deceleration.unwrap_or(deceleration as f64).max(1.0) / 100.0);
                 vx = if vx.abs() <= dec {
                     0.0
                 } else {
@@ -1135,7 +1134,7 @@ impl Runtime {
                 };
             }
             let prev_vy = inst.movement.vy;
-            let mut vy = prev_vy + gravity as f64 * 0.05;
+            let mut vy = prev_vy + inst.movement.gravity.unwrap_or(gravity as f64) * 0.05;
             vy = vy.min(16.0);
             let on_ground =
                 self.with_offset(idx, 0.0, 1.0, |rt| rt.obstacle_hit(idx, true).is_some());
