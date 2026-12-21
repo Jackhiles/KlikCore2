@@ -1,6 +1,7 @@
 //! The game launcher shown when KlikCore is started without a game: a library of game
 //! files with Play, desktop-shortcut and remove buttons. Games run in their own process.
 
+mod about;
 mod covers;
 mod devices;
 pub mod library;
@@ -10,8 +11,12 @@ mod art;
 pub mod update;
 pub mod upscale;
 mod extras;
+mod game_page;
+mod home;
 mod meta;
 mod pages;
+mod shell;
+mod ui;
 mod view;
 use view::Menu;
 
@@ -117,12 +122,12 @@ fn light() -> bool {
 
 #[allow(non_snake_case)]
 fn BG() -> Color {
-    if light() { Color::new(0.93, 0.93, 0.95, 1.0) } else { Color::new(0.055, 0.055, 0.067, 1.0) }
+    if light() { Color::new(0.935, 0.94, 0.955, 1.0) } else { Color::new(0.038, 0.041, 0.054, 1.0) }
 }
 /// Panels and the details pane.
 #[allow(non_snake_case)]
 fn CARD() -> Color {
-    if light() { Color::new(1.0, 1.0, 1.0, 1.0) } else { Color::new(0.095, 0.095, 0.115, 1.0) }
+    if light() { Color::new(1.0, 1.0, 1.0, 1.0) } else { Color::new(0.078, 0.083, 0.105, 1.0) }
 }
 #[allow(non_snake_case)]
 fn TEXT() -> Color {
@@ -130,7 +135,7 @@ fn TEXT() -> Color {
 }
 #[allow(non_snake_case)]
 fn MUTED() -> Color {
-    if light() { Color::new(0.40, 0.41, 0.47, 1.0) } else { Color::new(0.56, 0.57, 0.63, 1.0) }
+    if light() { Color::new(0.40, 0.41, 0.47, 1.0) } else { Color::new(0.55, 0.58, 0.66, 1.0) }
 }
 #[allow(non_snake_case)]
 fn ACCENT() -> Color {
@@ -140,12 +145,12 @@ fn ACCENT() -> Color {
 }
 #[allow(non_snake_case)]
 fn BUTTON() -> Color {
-    if light() { Color::new(0.86, 0.86, 0.89, 1.0) } else { Color::new(0.16, 0.16, 0.195, 1.0) }
+    if light() { Color::new(0.86, 0.86, 0.89, 1.0) } else { Color::new(0.135, 0.143, 0.178, 1.0) }
 }
 /// Pop-up menus and toasts.
 #[allow(non_snake_case)]
 fn MENU() -> Color {
-    if light() { Color::new(0.98, 0.98, 0.99, 1.0) } else { Color::new(0.14, 0.14, 0.17, 1.0) }
+    if light() { Color::new(0.98, 0.98, 0.99, 1.0) } else { Color::new(0.115, 0.122, 0.155, 1.0) }
 }
 #[allow(non_snake_case)]
 fn DANGER() -> Color {
@@ -156,7 +161,6 @@ fn WARN() -> Color {
     if light() { Color::new(0.86, 0.55, 0.10, 1.0) } else { Color::new(0.96, 0.73, 0.30, 1.0) }
 }
 
-const HEADER_H: f32 = 64.0;
 /// Space kept free at the bottom of panels (toasts appear there).
 const STATUS_H: f32 = 30.0;
 
@@ -186,17 +190,18 @@ static UI_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 /// Interface sizes offered in Settings (percent).
 const UI_SIZES: [u32; 4] = [100, 125, 150, 175];
 
-/// Screen size and pointer in interface units.
+/// The page's size (the window without the sidebar), and the pointer on it, in interface
+/// units.
 pub(crate) fn sw() -> f32 {
-    screen_width() / ui_scale()
+    screen_width() / ui_scale() - ui::inset().0
 }
 
 pub(crate) fn sh() -> f32 {
-    screen_height() / ui_scale()
+    screen_height() / ui_scale() - ui::inset().1
 }
 
 pub(crate) fn mouse() -> Vec2 {
-    Vec2::from(mouse_position()) / ui_scale()
+    Vec2::from(mouse_position()) / ui_scale() - vec2(ui::inset().0, 0.0)
 }
 
 /// KlikCore's icon (assets/icon, drawn by make_icon.py) and the launcher's UI font
@@ -230,11 +235,16 @@ pub fn window_icon() -> Option<macroquad::miniquad::conf::Icon> {
 
 pub fn window_conf() -> Conf {
     let icon = window_icon();
+    // Testing: KLIKCORE_LAUNCHER_SIZE=<width>x<height>.
+    let asked = std::env::var("KLIKCORE_LAUNCHER_SIZE").ok();
+    let size = asked.and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))).unwrap_or((1200, 760));
     Conf {
         window_title: "KlikCore 2".into(),
         icon,
-        window_width: 960,
-        window_height: 640,
+        window_width: size.0,
+        window_height: size.1,
+        // Smooth edges on the icons' lines and circles.
+        sample_count: 4,
         window_resizable: true,
         high_dpi: false,
         ..Default::default()
@@ -293,6 +303,8 @@ struct LauncherConfig {
     /// Light theme, and the accent colour (index into `ACCENTS`).
     light: bool,
     accent: u8,
+    /// The library as a list instead of covers.
+    list: bool,
 }
 
 impl LauncherConfig {
@@ -323,6 +335,7 @@ impl LauncherConfig {
             watch_dirs: Vec::new(),
             light: false,
             accent: 0,
+            list: false,
         };
         if let Ok(text) = std::fs::read_to_string(Self::file()) {
             for line in text.lines() {
@@ -340,6 +353,7 @@ impl LauncherConfig {
                     Some(("tests_dir", v)) if !v.trim().is_empty() => c.tests_dir = Some(PathBuf::from(v.trim())),
                     Some(("theme", v)) => c.light = v.trim() == "light",
                     Some(("accent", v)) => c.accent = v.trim().parse::<u8>().unwrap_or(0) % ACCENTS.len() as u8,
+                    Some(("view", v)) => c.list = v.trim() == "list",
                     Some(("watch_dirs", v)) => c.watch_dirs = v.split('|').map(str::trim).filter(|d| !d.is_empty()).map(PathBuf::from).collect(),
                     _ => {}
                 }
@@ -358,7 +372,7 @@ impl LauncherConfig {
 
     fn save(&self) {
         let text = format!(
-            "[launcher]\nsteam_mode={}\nstorage={}\nadd_self_to_steam={}\ndiscord={}\nupdate_check={}\nui_size={}\nsort={}\nfilter={}\nlast_seen_version={}\ntv_mode={}\ntests_dir={}\nwatch_dirs={}\ntheme={}\naccent={}\n",
+            "[launcher]\nsteam_mode={}\nstorage={}\nadd_self_to_steam={}\ndiscord={}\nupdate_check={}\nui_size={}\nsort={}\nfilter={}\nlast_seen_version={}\ntv_mode={}\ntests_dir={}\nwatch_dirs={}\ntheme={}\naccent={}\nview={}\n",
             if self.steam_copy { "copy" } else { "link" },
             self.storage.display(),
             if self.steam_self_never { "never" } else { "ask" },
@@ -372,7 +386,8 @@ impl LauncherConfig {
             self.tests_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default(),
             self.watch_dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join("|"),
             if self.light { "light" } else { "dark" },
-            self.accent
+            self.accent,
+            if self.list { "list" } else { "covers" }
         );
         self.apply_theme();
         TV_MODE.store(self.tv_active(), std::sync::atomic::Ordering::Relaxed);
@@ -398,6 +413,8 @@ enum Msg {
     UpdateInstalled(Result<PathBuf, String>),
     /// Cover / hero images decoded by the art worker.
     Art(covers::Art),
+    /// What a game is made of, for its page (None: it couldn't be read).
+    About(PathBuf, Option<about::About>),
     /// A compatibility check finished (None: it couldn't run).
     Compat(PathBuf, Option<meta::Compat>),
     /// This version's release notes, to show once.
@@ -420,7 +437,27 @@ struct Launcher {
     upscale_progress: Option<(f32, f64)>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
-    last_click: Option<(usize, f64)>,
+    /// The tab showing, and the game whose page is open over it.
+    tab: shell::Tab,
+    game_page: Option<usize>,
+    /// When the game page opened (a second click right after plays).
+    opened_at: f64,
+    /// The open game page's screenshots.
+    page_shots: Vec<PathBuf>,
+    about: HashMap<PathBuf, Option<about::About>>,
+    /// Where the library was scrolled to when a game was opened.
+    library_scroll: f32,
+    nav: ui::Nav,
+    /// Files seen on disk, and when they were looked for.
+    present: HashMap<PathBuf, (bool, f64)>,
+    /// When a controller was last used.
+    pad_seen: f64,
+    script: Vec<String>,
+    script_next: f64,
+    solid: Option<Material>,
+    /// The page showing, and since when.
+    page_was: (u8, usize),
+    page_since: f64,
     /// Play sessions (re-read when the log file changes).
     sessions: Vec<playlog::Session>,
     totals: HashMap<String, (u64, String)>,
@@ -468,10 +505,6 @@ struct Launcher {
     menu: Option<Menu>,
     /// A pop-up menu is open: other buttons ignore the mouse.
     block_input: bool,
-    /// Columns in the cover grid (for up / down navigation).
-    grid_cols: usize,
-    /// Scroll the selected game into view.
-    reveal: bool,
     /// Pairing and save sync with other devices on the network.
     sync: Option<crate::sync::Service>,
     devices_page: bool,
@@ -540,7 +573,20 @@ impl Launcher {
             upscale_progress: None,
             tx,
             rx,
-            last_click: None,
+            tab: shell::Tab::Home,
+            game_page: None,
+            opened_at: -10.0,
+            page_shots: Vec::new(),
+            about: HashMap::new(),
+            library_scroll: 0.0,
+            nav: ui::Nav::default(),
+            present: HashMap::new(),
+            pad_seen: -100.0,
+            script: std::env::var("KLIKCORE_LAUNCHER_STEPS").map(|s| s.split(',').map(str::to_string).collect()).unwrap_or_default(),
+            script_next: 1.5,
+            solid: ui::solid_material(),
+            page_was: (0, 0),
+            page_since: 0.0,
             sessions: Vec::new(),
             totals: HashMap::new(),
             log_stamp: None,
@@ -571,8 +617,6 @@ impl Launcher {
             search: String::new(),
             menu: None,
             block_input: false,
-            grid_cols: 1,
-            reveal: false,
             sync: (std::env::var_os("KLIKCORE_NO_SYNC").is_none()).then(crate::sync::Service::start),
             devices_page: false,
             remote_games_for: None,
@@ -602,8 +646,8 @@ impl Launcher {
         }
     }
 
-    /// Controller navigation: the D-pad / left stick move through the cover grid, A plays,
-    /// Y opens settings, B closes a panel or menu. Returns the action for the selected game.
+    /// The controller: the D-pad / left stick move the focus, A presses it, X plays the
+    /// game it's on, Y opens its settings, B goes back, LB / RB switch pages.
     fn pad_nav(&mut self) -> Option<(usize, u8)> {
         use gilrs::Button;
         self.pad_back = false;
@@ -613,7 +657,7 @@ impl Launcher {
         let p = self.pad.poll()?;
         let (lx, ly) = (p.left.x, p.left.y);
         let mut now = std::collections::HashSet::new();
-        for b in [Button::DPadUp, Button::DPadDown, Button::DPadLeft, Button::DPadRight, Button::South, Button::East, Button::North] {
+        for b in [Button::DPadUp, Button::DPadDown, Button::DPadLeft, Button::DPadRight, Button::South, Button::East, Button::North, Button::West, Button::LeftTrigger, Button::RightTrigger] {
             if p.pressed(b) {
                 now.insert(b);
             }
@@ -630,25 +674,35 @@ impl Launcher {
             return None;
         }
         let pressed = |b: Button| now.contains(&b) && !self.pad_held.contains(&b);
-        let moves = [(Button::DPadLeft, -1isize), (Button::DPadRight, 1), (Button::DPadUp, -(self.grid_cols.max(1) as isize)), (Button::DPadDown, self.grid_cols.max(1) as isize)];
-        let delta: Option<isize> = moves.iter().find(|(b, _)| pressed(*b)).map(|(_, d)| *d);
-        let (a, b, y) = (pressed(Button::South), pressed(Button::East), pressed(Button::North));
+        let moves = [(Button::DPadLeft, (-1.0, 0.0)), (Button::DPadRight, (1.0, 0.0)), (Button::DPadUp, (0.0, -1.0)), (Button::DPadDown, (0.0, 1.0))];
+        if let Some((_, d)) = moves.iter().find(|(b, _)| pressed(*b)) {
+            self.nav.step = Some(*d);
+        }
+        let on = |b| pressed(b);
+        let (a, b, x, y) = (on(Button::South), on(Button::East), on(Button::West), on(Button::North));
+        let turn = on(Button::RightTrigger) as isize - on(Button::LeftTrigger) as isize;
+        if !now.is_empty() {
+            self.pad_seen = get_time();
+        }
         self.pad_held = now;
         self.pad_back = b;
         self.pad_a = a;
-        if self.entries.is_empty() || !self.library_view() || self.menu.is_some() {
-            if b && self.show_log {
-                self.show_log = false;
-            }
+        if self.menu.is_some() || self.steam_confirm.is_some() {
             return None;
         }
-        if let Some(d) = delta {
-            self.move_selection(d);
+        if turn != 0 {
+            self.go_next(turn);
         }
-        match (self.selected, a, y) {
-            (Some(i), true, _) => Some((i, view::ACT_PLAY)),
-            (Some(i), _, true) => Some((i, view::ACT_SETTINGS)),
-            _ => None,
+        if !self.library_view() && !self.home_view() && self.game_page.is_none() {
+            return None;
+        }
+        let i = self.game_page.or(self.selected).filter(|&i| i < self.entries.len())?;
+        if x {
+            Some((i, view::ACT_PLAY))
+        } else if y {
+            Some((i, view::ACT_SETTINGS))
+        } else {
+            None
         }
     }
 
@@ -740,7 +794,7 @@ impl Launcher {
 
     /// A button; returns true when clicked.
     fn button(&self, r: Rect, label: &str, accent: bool, enabled: bool) -> bool {
-        let hover = enabled && !self.block_input && r.contains(mouse());
+        let hover = enabled && (self.hover(r) || self.focused(r));
         let base = if accent { ACCENT() } else { BUTTON() };
         let color = if !enabled {
             view::mix(BG(), base, 0.45)
@@ -749,16 +803,23 @@ impl Launcher {
         } else {
             base
         };
-        view::rrect(r.x, r.y, r.w, r.h, 8.0, color);
+        ui::rrect(r.x, r.y, r.w, r.h, 10.0, color);
         let tw = self.bold_width(label, 16);
-        let fg = if !enabled { MUTED() } else if accent { Color::new(0.06, 0.16, 0.13, 1.0) } else { TEXT() };
+        let fg = if !enabled { MUTED() } else if accent { ui::ON_ACCENT } else { TEXT() };
         self.bold_text(label, r.x + (r.w - tw) / 2.0, r.y + r.h / 2.0 + 6.0, 16, fg);
         self.tap(r)
     }
 
     /// A tap / click on `r`: pressed and released inside it, without dragging in between
     /// (on a phone, starting a swipe on a button must not press it).
+    /// The keyboard and controller can press it too.
     fn tap(&self, r: Rect) -> bool {
+        let pressed = self.spot(r);
+        pressed || self.tap_area(r)
+    }
+
+    /// A click, for places inside something else that the focus shouldn't stop at.
+    fn tap_area(&self, r: Rect) -> bool {
         !self.block_input
             && !self.dragging
             && is_mouse_button_released(MouseButton::Left)
@@ -775,11 +836,15 @@ impl Launcher {
             self.drag_scroll = self.scroll;
         }
         if let Some(p) = self.press_pos {
-            if is_mouse_button_down(MouseButton::Left) && !self.block_input && p.y > HEADER_H && (m.y - p.y).abs() > 12.0 {
+            if is_mouse_button_down(MouseButton::Left) && !self.block_input && (m.y - p.y).abs() > 12.0 {
                 self.dragging = true;
             }
             if self.dragging {
-                self.scroll = self.drag_scroll - (m.y - p.y);
+                let to = self.drag_scroll - (m.y - p.y);
+                // Let go while moving and the page glides on.
+                let v = (to - self.scroll) / get_frame_time().max(0.004);
+                self.nav.velocity = self.nav.velocity * 0.6 + v * 0.4;
+                self.scroll = to;
             }
         }
     }
@@ -914,7 +979,7 @@ impl Launcher {
                     }
                 }
                 Msg::WhatsNew(notes) => {
-                    if self.library_view() {
+                    if self.library_view() || self.home_view() {
                         self.open_extra(extras::Extra::WhatsNew(notes));
                     }
                 }
@@ -960,6 +1025,9 @@ impl Launcher {
                         }
                     }
                 }
+                Msg::About(p, a) => {
+                    self.about.insert(p, a);
+                }
                 Msg::Art(a) => {
                     let tex = |img: Option<covers::Rgba>| {
                         img.map(|i| {
@@ -980,64 +1048,149 @@ impl Launcher {
     }
 
     fn draw(&mut self) {
+        self.shell_inset();
         let (sw, sh) = (sw(), sh());
         clear_background(BG());
-        // Interface units -> pixels (phones draw everything larger).
-        let k = ui_scale();
-        if k != 1.0 {
-            set_camera(&Camera2D { target: vec2(sw / 2.0, sh / 2.0), zoom: vec2(2.0 / sw, 2.0 / sh), ..Default::default() });
-        }
+        ui::set_ui_camera();
         let pairing = self.sync.as_ref().is_some_and(|s| s.shared.lock().map(|g| g.pair.is_some()).unwrap_or(false));
-        self.block_input = self.menu.is_some() || pairing;
+        // The second click of a double click on a game plays it.
+        let just_opened = get_time() - self.opened_at < 0.4;
+        self.block_input = self.menu.is_some() || pairing || just_opened;
+        if just_opened && self.game_page.is_some() && is_mouse_button_released(MouseButton::Left) && get_time() > self.opened_at {
+            self.opened_at = -10.0;
+            if let Some(i) = self.game_page {
+                self.play(i);
+            }
+        }
         self.track_drag();
         // Read the controller every frame (panels use B / A from it too).
-        let pad_action = self.pad_nav();
+        let pad_action = self.pad_nav().or(self.scripted());
         // Android's Back button closes panels and menus like B on a controller.
-        // On the library itself it clears the search, then leaves the app.
+        // On the tabs it clears the search, then goes to Home, then leaves the app.
         #[cfg(target_os = "android")]
         if is_key_pressed(KeyCode::Back) {
-            if self.library_view() && self.menu.is_none() && !pairing {
-                if self.search.is_empty() {
-                    crate::android::go_home();
-                } else {
-                    self.search.clear();
-                    macroquad::miniquad::window::show_keyboard(false);
-                }
+            if self.home_view() && self.menu.is_none() && !pairing {
+                crate::android::go_home();
+            } else if self.library_view() && self.menu.is_none() && !pairing && !self.search.is_empty() {
+                self.search.clear();
+                macroquad::miniquad::window::show_keyboard(false);
             } else {
                 self.pad_back = true;
             }
         }
-        let top = HEADER_H;
-        if let Some(i) = self.steam_confirm {
-            self.draw_steam_confirm(top, i);
-        } else if self.steam_panel {
-            self.draw_steam_panel(top);
-        } else if self.settings_panel.is_some() {
-            self.draw_settings_panel(top, sh - STATUS_H);
-        } else if self.show_log {
-            self.draw_log(top, sh - STATUS_H);
-        } else if self.devices_page {
-            self.draw_devices_page(top);
-        } else if self.app_settings.is_some() {
-            self.draw_app_settings(top);
-        } else if self.extra.is_some() {
-            self.draw_extra(top);
-        } else {
-            self.draw_library(sw, sh, pad_action);
+        self.nav_begin(pairing || self.steam_confirm.is_some());
+        if self.menu.is_some() {
+            self.nav.layer.set(ui::Layer::Page);
         }
-        if !self.library_view() {
+        let shown = self.shown_page();
+        // Two games' pages, two settings pages: each comes in anew.
+        if shown != self.page_was {
+            self.page_was = shown;
+            self.page_since = get_time();
+            self.nav.focus = None;
+        }
+        if let Some(i) = self.steam_confirm {
+            self.draw_steam_confirm(0.0, i);
+        } else if self.steam_panel {
+            self.draw_steam_panel(0.0);
+        } else if self.settings_panel.is_some() {
+            self.draw_settings_panel(0.0, sh - STATUS_H);
+        } else if self.show_log {
+            self.draw_log(0.0, sh - STATUS_H);
+        } else if self.devices_page {
+            self.draw_devices_page(0.0);
+        } else if self.app_settings.is_some() {
+            self.draw_app_settings(0.0);
+        } else if self.extra.is_some() {
+            self.draw_extra(0.0);
+        } else if self.game_page.is_some() {
+            self.draw_game_page();
+        } else if self.tab == shell::Tab::Library {
+            self.draw_library();
+        } else {
+            self.draw_home();
+        }
+        if !self.library_view() && !self.home_view() {
             while get_char_pressed().is_some() {}
         }
-        // The header last, so scrolled content slides under it.
-        self.draw_header(sw);
-        // Version in the bottom-left corner (below where toasts appear).
-        let version = format!("v{}", update::current_version());
-        self.text(&version, 13.0, sh - 7.0, 12, Color::new(0.0, 0.0, 0.0, 0.6));
-        self.text(&version, 12.0, sh - 8.0, 12, Color::new(MUTED().r, MUTED().g, MUTED().b, 0.75));
+        // A new page fades in.
+        let t = ((get_time() - self.page_since) / 0.16) as f32;
+        if t < 1.0 {
+            draw_rectangle(0.0, 0.0, sw, sh, ui::alpha(BG(), (1.0 - t) * (1.0 - t)));
+        }
+        if let Some((i, a)) = pad_action {
+            self.game_action(i, a);
+        }
+        self.draw_pad_hints();
+        self.draw_toasts(sw, sh);
+        self.draw_shell();
+        // (The whole window from here on.)
+        let (sw, sh) = (screen_width() / ui_scale(), screen_height() / ui_scale());
         self.draw_overlays(sw, sh);
+        self.nav_end();
         self.draw_pair_prompt(sw, sh);
+        if let Some(m) = &self.solid {
+            gl_use_material(m);
+            draw_rectangle(0.0, 0.0, sw, sh, WHITE);
+            gl_use_default_material();
+        }
         self.end_press();
         set_default_camera();
+    }
+
+    /// Testing: the next step of KLIKCORE_LAUNCHER_STEPS, one every third of a second:
+    /// l r u d (move the focus), a b x y lb rb (the controller's buttons).
+    fn scripted(&mut self) -> Option<(usize, u8)> {
+        if self.script.is_empty() || get_time() < self.script_next {
+            return None;
+        }
+        self.script_next = get_time() + 0.35;
+        self.pad_seen = get_time();
+        let step = self.script.remove(0);
+        println!("{step}: page {:?}, focus {:?}", self.shown_page(), self.nav.focus.map(|f| f.0));
+        match step.as_str() {
+            "l" => self.nav.step = Some((-1.0, 0.0)),
+            "r" => self.nav.step = Some((1.0, 0.0)),
+            "u" => self.nav.step = Some((0.0, -1.0)),
+            "d" => self.nav.step = Some((0.0, 1.0)),
+            "a" => self.pad_a = true,
+            "b" => self.pad_back = true,
+            "lb" => self.go_next(-1),
+            "rb" => self.go_next(1),
+            "y" => return self.game_page.or(self.selected).map(|i| (i, view::ACT_SETTINGS)),
+            _ => {}
+        }
+        None
+    }
+
+    /// Which page is showing, to notice when it changes.
+    fn shown_page(&self) -> (u8, usize) {
+        let extra = |e: &extras::Extra| match e {
+            extras::Extra::Collections(i) => (10, *i),
+            extras::Extra::Screenshots(i) => (11, *i),
+            extras::Extra::Report(i) => (12, *i),
+            extras::Extra::WhatsNew(_) => (13, 0),
+            extras::Extra::Tests => (14, 0),
+        };
+        if let Some(i) = self.steam_confirm {
+            (1, i)
+        } else if self.steam_panel {
+            (2, 0)
+        } else if let Some((i, _)) = &self.settings_panel {
+            (3, *i)
+        } else if self.show_log {
+            (4, 0)
+        } else if self.devices_page {
+            (5, self.games_chooser as usize + 2 * self.remote_games_for.is_some() as usize)
+        } else if self.app_settings.is_some() {
+            (6, 0)
+        } else if let Some(e) = &self.extra {
+            extra(e)
+        } else if let Some(i) = self.game_page {
+            (7, i)
+        } else {
+            (8, (self.tab == shell::Tab::Library) as usize)
+        }
     }
 
     /// Find Fusion games in Steam and add them (linked in place, or copied to storage).
@@ -1168,13 +1321,15 @@ pub async fn run() {
     l.scan_game_folders();
     // Testing: KLIKCORE_LAUNCHER_SHOT=<file.png> saves the window once artwork has loaded
     // (or after 20 s), then exits. KLIKCORE_LAUNCHER_SELECT=<n> selects the n-th game,
-    // KLIKCORE_LAUNCHER_PAGE=settings|steam|log|devices|app|tests|screenshots|report|collections|whatsnew opens that page.
+    // KLIKCORE_LAUNCHER_PAGE=library|game|settings|steam|log|devices|app|tests|screenshots|report|collections|whatsnew opens that page.
     let shot = std::env::var_os("KLIKCORE_LAUNCHER_SHOT").map(PathBuf::from);
     if let Some(n) = std::env::var("KLIKCORE_LAUNCHER_SELECT").ok().and_then(|v| v.parse::<usize>().ok()) {
         l.selected = Some(n);
     }
     match std::env::var("KLIKCORE_LAUNCHER_PAGE").as_deref() {
         Ok("settings") if !l.entries.is_empty() => l.game_action(l.selected.unwrap_or(0).min(l.entries.len() - 1), view::ACT_SETTINGS),
+        Ok("library") => l.tab = shell::Tab::Library,
+        Ok("game") if !l.entries.is_empty() => l.open_game(l.selected.unwrap_or(0).min(l.entries.len() - 1)),
         Ok("steam") => l.steam_panel = true,
         Ok("log") => l.show_log = true,
         Ok("devices") => l.devices_page = true,
@@ -1239,6 +1394,7 @@ pub async fn run() {
         l.draw();
         if let Some(p) = &shot {
             let settled = !l.art_requested.is_empty() && l.art_requested.iter().all(|g| l.art.contains_key(g));
+            let settled = settled && l.script.is_empty() && get_time() > l.script_next + 0.6;
             if (settled && get_time() - started > 2.0) || get_time() - started > 20.0 {
                 get_screen_data().export_png(&p.to_string_lossy());
                 return;

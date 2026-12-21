@@ -9,12 +9,6 @@ pub(super) const CARD_PAD: f32 = 22.0;
 pub(super) const SECTION_GAP: f32 = 30.0;
 const MAX_W: f32 = 860.0;
 
-fn draw_back_arrow(cx: f32, cy: f32, c: Color) {
-    draw_line(cx - 7.0, cy, cx + 7.0, cy, 2.0, c);
-    draw_line(cx - 7.0, cy, cx - 1.0, cy - 6.0, 2.0, c);
-    draw_line(cx - 7.0, cy, cx - 1.0, cy + 6.0, 2.0, c);
-}
-
 /// Layout of a page: the content column and where the next element goes.
 pub(super) struct Page {
     pub x: f32,
@@ -23,6 +17,11 @@ pub(super) struct Page {
 }
 
 impl Launcher {
+    /// The page is one of the sidebar's.
+    fn main_page(&self) -> bool {
+        self.show_log || self.steam_panel || self.app_settings.is_some() || (self.devices_page && self.remote_games_for.is_none() && !self.games_chooser)
+    }
+
     /// Page title with a back arrow; scrolls with the content. Returns the layout and
     /// whether the page should close (arrow, Escape or the controller's B).
     pub(super) fn page_start(&mut self, top: f32, title: &str, subtitle: &str) -> (Page, bool) {
@@ -30,9 +29,12 @@ impl Launcher {
         let w = (sw - 48.0).min(MAX_W);
         let x = (sw - w) / 2.0;
         let y = top + 24.0 - self.scroll;
-        let back = self.icon_button(Rect::new(x, y, 40.0, 40.0), draw_back_arrow);
-        let t = self.fit(title, 26, w - 60.0);
-        self.bold_text(&t, x + 56.0, y + 29.0, 26, TEXT());
+        // Pages the sidebar leads to have nothing to go back to.
+        let main = self.main_page();
+        let back = !main && self.icon_button(Rect::new(x, y, 40.0, 40.0), |x, y, c| super::ui::icon(super::ui::Icon::Back, x, y, c));
+        let indent = if main { 0.0 } else { 56.0 };
+        let t = self.fit(title, 28, w - indent);
+        self.bold_text(&t, x + indent, y + 30.0, 28, TEXT());
         let mut ny = y + 52.0;
         if !subtitle.is_empty() {
             let s = self.fit(subtitle, 15, w);
@@ -47,19 +49,31 @@ impl Launcher {
     pub(super) fn page_scroll(&mut self, top: f32, end: f32) {
         let content = end + self.scroll - top + 40.0;
         let max = (content - (sh() - top)).max(0.0);
-        if !self.block_input {
-            self.scroll -= mouse_wheel().1 * 0.5;
-        }
         self.scroll = self.scroll.clamp(0.0, max);
     }
 
     pub(super) fn section_title(&self, p: &mut Page, title: &str) {
-        self.bold_text(title, p.x + 4.0, p.y + 16.0, 15, MUTED());
-        p.y += 28.0;
+        // Titles were written in capitals; ordinary words read better.
+        let mut t = title.to_lowercase();
+        if let Some(f) = t.get_mut(..1) {
+            f.make_ascii_uppercase();
+        }
+        let t = t.replace("Klikcore", "KlikCore");
+        self.bold_text(&t, p.x + 2.0, p.y + 16.0, 18, TEXT());
+        p.y += 32.0;
     }
 
     /// A segmented switch ending at `right`; returns the option clicked.
     fn segmented(&self, right: f32, y: f32, options: &[&str], selected: usize) -> Option<usize> {
+        // On or off: a switch.
+        if options == ["Off", "On"] {
+            let r = Rect::new(right - 50.0, y + 5.0, 50.0, 28.0);
+            let on = self.anim(("switch", (y + self.scroll) as i32), (selected == 1) as u8 as f32);
+            let hover = self.hover(r) as u8 as f32;
+            rrect(r.x, r.y, r.w, r.h, 14.0, mix(mix(BUTTON(), TEXT(), 0.08 + 0.06 * hover), ACCENT(), on));
+            draw_circle(r.x + 14.0 + 22.0 * on, r.y + 14.0, 10.0, mix(mix(MUTED(), TEXT(), 0.4), if light() { WHITE } else { super::ui::ON_ACCENT }, on));
+            return self.tap(r).then_some(1 - selected.min(1));
+        }
         let widths: Vec<f32> = options.iter().map(|o| self.bold_width(o, 15) + 28.0).collect();
         let total: f32 = widths.iter().sum::<f32>() + 8.0;
         let h = 38.0;
@@ -72,11 +86,11 @@ impl Launcher {
             let r = Rect::new(x, y + 4.0, *w, h - 8.0);
             let hover = !self.block_input && r.contains(mouse);
             if k == selected {
-                rrect(r.x, r.y, r.w, r.h, 7.0, ACCENT());
+                rrect(r.x, r.y, r.w, r.h, 8.0, ACCENT());
             } else if hover {
                 rrect(r.x, r.y, r.w, r.h, 7.0, mix(BG(), TEXT(), 0.08));
             }
-            let fg = if k == selected { Color::new(0.1, 0.06, 0.02, 1.0) } else { mix(TEXT(), MUTED(), 0.25) };
+            let fg = if k == selected { super::ui::ON_ACCENT } else { mix(TEXT(), MUTED(), 0.25) };
             self.bold_text(o, r.x + (r.w - self.bold_width(o, 15)) / 2.0, r.y + 20.0, 15, fg);
             if self.tap(r) {
                 clicked = Some(k);
@@ -88,6 +102,9 @@ impl Launcher {
 
     /// Width a segmented switch needs.
     pub(super) fn segmented_width(&self, options: &[&str]) -> f32 {
+        if options == ["Off", "On"] {
+            return 50.0;
+        }
         options.iter().map(|o| self.bold_width(o, 15) + 28.0).sum::<f32>() + 8.0
     }
 
@@ -113,7 +130,7 @@ impl Launcher {
 
     /// A rounded card from `y0` to the page's current position.
     pub(super) fn card_behind(&self, x: f32, y0: f32, w: f32, y1: f32) {
-        rrect(x, y0, w, y1 - y0, 12.0, CARD());
+        super::ui::panel(Rect::new(x, y0, w, y1 - y0), 14.0);
     }
 
     /// Height of a card holding settings rows with these options.
@@ -284,9 +301,9 @@ impl Launcher {
         if !android {
             self.watched_card(&mut p);
         }
-        self.bold_text("GAME DEFAULTS", p.x + 4.0, p.y + 16.0, 15, MUTED());
+        self.bold_text("Game defaults", p.x + 2.0, p.y + 16.0, 18, TEXT());
         let note = self.fit("For games whose settings you haven't changed. A game's own settings page overrides these.", 14, p.w - 8.0);
-        self.text(&note, p.x + 4.0, p.y + 40.0, 14, MUTED());
+        self.text(&note, p.x + 2.0, p.y + 40.0, 14, MUTED());
         p.y += 56.0;
         if self.game_setting_cards(&mut p, &mut defaults) {
             defaults.save();
@@ -322,7 +339,7 @@ impl Launcher {
         let one_line = widths.iter().sum::<f32>() + 20.0 <= inner;
         let buttons_h = if one_line { 40.0 } else { 3.0 * 48.0 - 8.0 };
         let h = CARD_PAD + 22.0 + 28.0 + buttons_h + CARD_PAD;
-        rrect(p.x, p.y, p.w, h, 12.0, CARD());
+        rrect(p.x, p.y, p.w, h, 14.0, CARD());
         self.text("Move your progress between KlikCore and the original game.", p.x + CARD_PAD, p.y + CARD_PAD + 14.0, 15, TEXT());
         let line = self.fit(confirm.unwrap_or(&status), 14, inner);
         self.text(&line, p.x + CARD_PAD, p.y + CARD_PAD + 38.0, 14, if confirm.is_some() { ACCENT() } else { MUTED() });
@@ -407,7 +424,7 @@ impl Launcher {
         p.y += 64.0;
         if !self.steam_lines.is_empty() {
             let h = self.steam_lines.len() as f32 * 26.0 + 2.0 * 14.0;
-            rrect(p.x, p.y, p.w, h, 12.0, CARD());
+            rrect(p.x, p.y, p.w, h, 14.0, CARD());
             for (k, line) in self.steam_lines.iter().enumerate() {
                 let l = self.fit(line, 15, p.w - 2.0 * CARD_PAD);
                 self.text(&l, p.x + CARD_PAD, p.y + 14.0 + 19.0 + k as f32 * 26.0, 15, TEXT());
@@ -460,10 +477,10 @@ impl Launcher {
             if self.sessions.len() == 1 { "" } else { "s" },
             playlog::duration(total)
         );
-        let (mut p, close) = self.page_start(top, "Play log", &subtitle);
+        let (mut p, close) = self.page_start(top, "Activity", &subtitle);
         self.stats_card(&mut p);
         if self.sessions.is_empty() {
-            rrect(p.x, p.y, p.w, 80.0, 12.0, CARD());
+            rrect(p.x, p.y, p.w, 80.0, 14.0, CARD());
             self.text("Nothing yet: play a game and its session shows up here.", p.x + CARD_PAD, p.y + 46.0, 16, MUTED());
             p.y += 80.0;
         } else {
@@ -471,7 +488,7 @@ impl Launcher {
             let h = self.sessions.len() as f32 * row + 12.0;
             // Only the visible part of a long log is drawn.
             let (y0, sh) = (p.y, sh());
-            rrect(p.x, y0, p.w, h, 12.0, CARD());
+            rrect(p.x, y0, p.w, h, 14.0, CARD());
             for (k, s) in self.sessions.iter().rev().enumerate() {
                 let y = y0 + 6.0 + k as f32 * row;
                 if y + row < top || y > sh {

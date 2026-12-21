@@ -62,7 +62,7 @@ fn open_url(url: &str) {
     let _ = crate::runtime::files::open_web(url);
 }
 
-fn open_path(p: &Path) {
+pub(super) fn open_path(p: &Path) {
     let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
     let _ = std::process::Command::new(opener).arg(p).spawn();
 }
@@ -166,14 +166,8 @@ impl Launcher {
     }
 
     pub(super) fn open_extra(&mut self, e: Extra) {
-        self.devices_page = false;
-        self.steam_panel = false;
-        self.settings_panel = None;
-        self.app_settings = None;
-        self.show_log = false;
-        self.collection_input = None;
+        self.close_pages();
         self.extra = Some(e);
-        self.scroll = 0.0;
     }
 
     pub(super) fn draw_extra(&mut self, top: f32) {
@@ -205,7 +199,7 @@ impl Launcher {
         // A new collection.
         self.section_title(&mut p, "NEW COLLECTION");
         let h = 74.0;
-        rrect(p.x, p.y, p.w, h, 12.0, CARD());
+        rrect(p.x, p.y, p.w, h, 14.0, CARD());
         let mut text = self.collection_input.clone().unwrap_or_default();
         while let Some(c) = get_char_pressed() {
             if !c.is_control() && text.chars().count() < 40 {
@@ -240,7 +234,7 @@ impl Launcher {
 
     // --- Screenshots -------------------------------------------------------------------
 
-    fn shot_texture(&mut self, path: &Path) -> Option<Texture2D> {
+    pub(super) fn shot_texture(&mut self, path: &Path) -> Option<Texture2D> {
         if let Some(t) = self.shot_textures.get(path) {
             return t.clone();
         }
@@ -330,7 +324,7 @@ impl Launcher {
             ("KlikCore's version and your system (Windows / Linux, no personal details)", true),
         ];
         let h = CARD_PAD * 2.0 + items.len() as f32 * 28.0 + 8.0;
-        rrect(p.x, p.y, p.w, h, 12.0, CARD());
+        rrect(p.x, p.y, p.w, h, 14.0, CARD());
         for (k, (label, have)) in items.iter().enumerate() {
             let y = p.y + CARD_PAD + 18.0 + k as f32 * 28.0;
             self.text(if *have { "+" } else { "-" }, p.x + CARD_PAD, y, 16, if *have { ACCENT() } else { MUTED() });
@@ -553,7 +547,7 @@ impl Launcher {
             }
         }
         let h: f32 = lines.iter().map(|l| if l.1 == 8 { 10.0 } else { l.1 as f32 + 10.0 }).sum::<f32>() + 2.0 * CARD_PAD;
-        rrect(p.x, p.y, p.w, h, 12.0, CARD());
+        rrect(p.x, p.y, p.w, h, 14.0, CARD());
         let mut y = p.y + CARD_PAD;
         for (t, size, color, indent) in &lines {
             if *size == 8 {
@@ -669,7 +663,7 @@ impl Launcher {
         let row = 52.0;
         let h = files.len() as f32 * row + 8.0;
         if !files.is_empty() {
-            rrect(p.x, p.y, p.w, h, 12.0, CARD());
+            rrect(p.x, p.y, p.w, h, 14.0, CARD());
         }
         let mut run = None;
         let mut toggle = None;
@@ -713,7 +707,7 @@ impl Launcher {
             self.section_title(&mut p, "OUTPUT");
             let lines: Vec<&str> = text.lines().take(60).collect();
             let h = lines.len() as f32 * 20.0 + 2.0 * CARD_PAD;
-            rrect(p.x, p.y, p.w, h, 12.0, CARD());
+            rrect(p.x, p.y, p.w, h, 14.0, CARD());
             for (k, l) in lines.iter().enumerate() {
                 let l = self.fit(l, 13, p.w - 2.0 * CARD_PAD);
                 let c = if l.contains("FAIL") { DANGER() } else if l.contains("PASS") { ACCENT() } else { mix(TEXT(), MUTED(), 0.3) };
@@ -738,7 +732,7 @@ impl Launcher {
         let shown = snaps.len().min(8);
         let row = 52.0;
         let h = ROW_H + shown as f32 * row + if shown > 0 { 8.0 } else { 0.0 };
-        rrect(p.x, p.y, p.w, h, 12.0, CARD());
+        rrect(p.x, p.y, p.w, h, 14.0, CARD());
         self.text("Snapshots", p.x + CARD_PAD, p.y + 31.0, 17, TEXT());
         let hint = self.fit("A copy of KlikCore's saves to go back to. Copies between games appear here too.", 14, p.w - 2.0 * CARD_PAD - 190.0);
         self.text(&hint, p.x + CARD_PAD, p.y + 53.0, 14, MUTED());
@@ -826,7 +820,7 @@ impl Launcher {
         let bar_row = 30.0;
         let chart_h = 90.0;
         let h = CARD_PAD + 30.0 + top as f32 * bar_row + 24.0 + chart_h + 40.0 + CARD_PAD;
-        rrect(p.x, p.y, p.w, h, 12.0, CARD());
+        rrect(p.x, p.y, p.w, h, 14.0, CARD());
         let x0 = p.x + CARD_PAD;
         let inner = p.w - 2.0 * CARD_PAD;
         let summary = format!("{} played  -  {} games  -  {} sessions", playlog::duration(total), per_game.len(), self.sessions.len());
@@ -958,7 +952,7 @@ impl Launcher {
         let dirs = self.config.watch_dirs.clone();
         let row = 52.0;
         let h = ROW_H + dirs.len() as f32 * row + if dirs.is_empty() { 0.0 } else { 8.0 };
-        rrect(p.x, p.y, p.w, h, 12.0, CARD());
+        rrect(p.x, p.y, p.w, h, 14.0, CARD());
         self.text("New games appear on their own", p.x + CARD_PAD, p.y + 31.0, 17, TEXT());
         let hint = self.fit("Games added to these folders join the library when KlikCore starts", 14, p.w - 2.0 * CARD_PAD - 290.0);
         self.text(&hint, p.x + CARD_PAD, p.y + 53.0, 14, MUTED());

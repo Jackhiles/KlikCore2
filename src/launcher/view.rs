@@ -1,6 +1,8 @@
-//! The library screen: header with search, a grid of game covers, the selected game's
-//! details, pop-up menus and toasts.
+//! The library: search, sorting and filters over a grid (or list) of games; the covers
+//! shown everywhere; pop-up menus and toasts.
 
+use super::ui::{alpha, icon, panel, picture, rgradient, shadow, Icon, Layer, ON_ACCENT};
+pub(super) use super::ui::rrect;
 use super::*;
 
 /// What a pop-up menu entry does.
@@ -9,7 +11,6 @@ pub(super) enum MenuAction {
     AddGame,
     AddFolder,
     SteamGames,
-    PlayLog,
     DataFolder,
     Devices,
     GetGames,
@@ -19,7 +20,9 @@ pub(super) enum MenuAction {
     GameFolder(usize),
     RefreshArt(usize),
     Upscale(usize, super::upscale::Style),
-    AppSettings,
+    Theme,
+    Sort(u8),
+    GameSettings(usize),
     Favourite(usize),
     Collections(usize),
     CheckCompat(usize),
@@ -48,16 +51,26 @@ pub(super) struct Menu {
 pub(super) const ACT_PLAY: u8 = 0;
 pub(super) const ACT_SETTINGS: u8 = 4;
 
-const GAP: f32 = 18.0;
+const GAP: f32 = 20.0;
 /// Narrower on phones, so more covers fit across.
-const MIN_CARD_W: f32 = if cfg!(target_os = "android") { 128.0 } else { 150.0 };
-const MAX_CARD_W: f32 = 220.0;
-const TITLE_SPACE: f32 = 46.0;
-/// The sort / filter chips above the cover grid.
-const TOOLBAR_H: f32 = 46.0;
+const MIN_CARD_W: f32 = if cfg!(target_os = "android") { 118.0 } else { 152.0 };
+/// Two lines of title and the play time.
+const TITLE_SPACE: f32 = 66.0;
+/// The library's title, search and filters, which stay at the top.
+const BAR_H: f32 = 124.0;
+const SORTS: [&str; 3] = ["Recently played", "Name", "Most played"];
+
+/// What was asked of a game's cover.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum CardHit {
+    Open,
+    Play,
+    Star,
+    Menu(f32, f32),
+}
 
 /// A five-pointed star (favourites).
-fn draw_star(cx: f32, cy: f32, r: f32, c: Color) {
+pub(super) fn draw_star(cx: f32, cy: f32, r: f32, c: Color) {
     let pt = |k: usize, rad: f32| {
         let a = -std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::PI / 5.0;
         vec2(cx + rad * a.cos(), cy + rad * a.sin())
@@ -69,31 +82,9 @@ fn draw_star(cx: f32, cy: f32, r: f32, c: Color) {
     }
 }
 
-/// A filled rectangle with rounded corners (opaque colours only: the parts overlap).
-pub(super) fn rrect(x: f32, y: f32, w: f32, h: f32, r: f32, c: Color) {
-    let r = r.min(w / 2.0).min(h / 2.0);
-    draw_rectangle(x + r, y, w - 2.0 * r, h, c);
-    draw_rectangle(x, y + r, r, h - 2.0 * r, c);
-    draw_rectangle(x + w - r, y + r, r, h - 2.0 * r, c);
-    for (cx, cy) in [(x + r, y + r), (x + w - r, y + r), (x + r, y + h - r), (x + w - r, y + h - r)] {
-        draw_circle(cx, cy, r, c);
-    }
-}
-
 /// `a` blended towards `b` by t (opaque result).
 pub(super) fn mix(a: Color, b: Color, t: f32) -> Color {
     Color::new(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1.0)
-}
-
-fn draw_dots(cx: f32, cy: f32, c: Color) {
-    for dx in [-7.0, 0.0, 7.0] {
-        draw_circle(cx + dx, cy, 2.2, c);
-    }
-}
-
-fn draw_plus(cx: f32, cy: f32, s: f32, c: Color) {
-    draw_rectangle(cx - s, cy - 1.0, 2.0 * s, 2.0, c);
-    draw_rectangle(cx - 1.0, cy - s, 2.0, 2.0 * s, c);
 }
 
 impl Launcher {
@@ -147,187 +138,141 @@ impl Launcher {
         (0..self.entries.len()).filter(|&k| super::meta::version_group(&self.entries[k].title) == g).collect()
     }
 
-    /// The sort and filter chips; returns true if one was clicked.
-    fn draw_toolbar(&mut self, x: f32, y: f32, right: f32) {
-        let sort = ["Recently played", "Name", "Most played"][self.config.sort.min(2) as usize];
-        let mut chips: Vec<(String, String)> = vec![(format!("Sort: {sort}"), "#sort".into()), ("All".into(), String::new()), ("Favourites".into(), "fav".into())];
+    /// The library's fixed top: title, search, sort, grid or list, filters.
+    fn draw_library_bar(&mut self, pad: f32, count: usize) {
+        let sw = sw();
+        draw_rectangle(0.0, 0.0, sw, BAR_H, BG());
+        rgradient(Rect::new(0.0, BAR_H, sw, 16.0), 0.0, BG(), alpha(BG(), 0.0));
+        self.nav.layer.set(Layer::Fixed);
+        self.bold_text("Library", pad, 48.0, 28, TEXT());
+        let tw = self.bold_width("Library", 28);
+        let narrow = sw < 620.0;
+        if !narrow {
+            self.text(&count.to_string(), pad + tw + 12.0, 47.0, 17, MUTED());
+        }
+        // Grid or list.
+        let toggle = Rect::new(sw - pad - 42.0, 22.0, 42.0, 40.0);
+        if self.icon_button(toggle, |x, y, c| icon(if self.config.list { Icon::Grid } else { Icon::List }, x, y, c)) {
+            self.config.list = !self.config.list;
+            self.config.save();
+            self.jump_to(0.0);
+        }
+        // Search: typing anywhere in the library filters it.
+        let right = toggle.x - 10.0;
+        let w = (right - pad - tw - 70.0).min(340.0);
+        let r = Rect::new(right - w, 22.0, w, 40.0);
+        // Phones: tapping the search box brings up the on-screen keyboard.
+        #[cfg(target_os = "android")]
+        if self.tap_area(r) {
+            macroquad::miniquad::window::show_keyboard(true);
+        }
+        let on = self.anim("search", !self.search.is_empty() as u8 as f32);
+        rrect(r.x, r.y, r.w, r.h, 12.0, mix(mix(CARD(), TEXT(), 0.05), ACCENT(), on * 0.7));
+        rrect(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0, 11.0, CARD());
+        icon(Icon::Search, r.x + 21.0, r.y + 20.0, MUTED());
+        if self.search.is_empty() {
+            self.text(if w > 180.0 { "Type to search" } else { "Search" }, r.x + 40.0, r.y + 25.5, 15, MUTED());
+        } else {
+            let shown = self.fit(&self.search, 15, r.w - 84.0);
+            self.text(&shown, r.x + 40.0, r.y + 25.5, 15, TEXT());
+            if (get_time() * 2.0) as i64 % 2 == 0 {
+                let cx = r.x + 40.0 + self.text_width(&shown, 15) + 2.0;
+                draw_rectangle(cx, r.y + 11.0, 1.5, 18.0, TEXT());
+            }
+            let clear = Rect::new(r.x + r.w - 36.0, r.y + 4.0, 32.0, 32.0);
+            icon(Icon::Close, clear.x + 16.0, clear.y + 16.0, if self.hover(clear) { TEXT() } else { MUTED() });
+            if self.tap(clear) {
+                self.search.clear();
+                self.jump_to(0.0);
+            }
+        }
+        // Sort and filters.
+        let y = 78.0;
+        let sort = Rect::new(pad, y, self.text_width(SORTS[self.config.sort.min(2) as usize], 14) + 48.0, 32.0);
+        rrect(sort.x, sort.y, sort.w, sort.h, 10.0, if self.hover(sort) { mix(BUTTON(), TEXT(), 0.08) } else { BUTTON() });
+        self.text(SORTS[self.config.sort.min(2) as usize], sort.x + 14.0, sort.y + 21.0, 14, TEXT());
+        let (ax, ay) = (sort.x + sort.w - 19.0, sort.y + 14.5);
+        draw_line(ax - 4.0, ay, ax, ay + 4.0, 1.8, MUTED());
+        draw_line(ax, ay + 4.0, ax + 4.0, ay, 1.8, MUTED());
+        if self.tap(sort) {
+            self.open_menu(sort.x, sort.y + sort.h + 6.0, SORTS.iter().enumerate().map(|(k, s)| (*s, MenuAction::Sort(k as u8))).collect(), false);
+        }
+        let mut chips: Vec<(String, String)> = vec![("All".into(), String::new()), ("Favourites".into(), "fav".into())];
         if self.entries.iter().any(|e| e.path.to_string_lossy().to_lowercase().contains("steamapps")) {
             chips.push(("Steam".into(), "steam".into()));
         }
         for c in self.meta.collections() {
             chips.push((c.clone(), format!("c:{c}")));
         }
-        draw_rectangle(0.0, y - 10.0, right + 24.0, TOOLBAR_H, BG());
-        let mut cx = x;
+        let mut cx = sort.x + sort.w + 14.0;
         let mut clicked = None;
         for (label, key) in &chips {
-            let w = self.bold_width(label, 14) + 26.0;
-            if cx + w > right {
+            let w = self.bold_width(label, 14) + 28.0;
+            if cx + w > sw - pad {
                 break;
             }
-            let r = Rect::new(cx, y, w, 30.0);
-            let on = key != "#sort" && *key == self.config.filter;
-            let hover = !self.block_input && r.contains(mouse());
-            let bg = if on { ACCENT() } else if hover { mix(BUTTON(), TEXT(), 0.08) } else { BUTTON() };
-            rrect(r.x, r.y, r.w, r.h, 15.0, bg);
-            let fg = if on { Color::new(0.08, 0.05, 0.02, 1.0) } else { TEXT() };
-            self.bold_text(label, r.x + 13.0, r.y + 20.0, 14, fg);
+            let r = Rect::new(cx, y, w, 32.0);
+            let on = self.anim(("chip", key), (*key == self.config.filter) as u8 as f32);
+            let hover = self.anim(("chip-h", key), self.hover(r) as u8 as f32);
+            rrect(r.x, r.y, r.w, r.h, 16.0, mix(mix(BG(), TEXT(), 0.05 + 0.07 * hover), ACCENT(), on));
+            self.bold_text(label, r.x + 14.0, r.y + 21.0, 14, mix(mix(MUTED(), TEXT(), 0.4), ON_ACCENT, on));
             if self.tap(r) {
                 clicked = Some(key.clone());
             }
-            cx += w + 8.0;
+            cx += w + 7.0;
         }
         if let Some(k) = clicked {
-            if k == "#sort" {
-                self.config.sort = (self.config.sort + 1) % 3;
-            } else {
-                self.config.filter = k;
-            }
+            self.config.filter = k;
             self.config.save();
-            self.scroll = 0.0;
+            self.jump_to(0.0);
         }
-    }
-
-    /// Move the selection by `delta` places among the visible games.
-    pub(super) fn move_selection(&mut self, delta: isize) {
-        let vis = self.visible();
-        if vis.is_empty() {
-            return;
-        }
-        let cur = self.selected.and_then(|s| vis.iter().position(|&i| i == s));
-        let next = match cur {
-            None => 0,
-            Some(k) => (k as isize + delta).clamp(0, vis.len() as isize - 1) as usize,
-        };
-        self.selected = Some(vis[next]);
-        self.reveal = true;
+        self.nav.layer.set(Layer::Page);
     }
 
     /// A small square button with a drawn icon; returns true when clicked.
     pub(super) fn icon_button(&self, r: Rect, draw_icon: impl Fn(f32, f32, Color)) -> bool {
-        let hover = !self.block_input && r.contains(mouse());
-        rrect(r.x, r.y, r.w, r.h, 8.0, if hover { mix(BUTTON(), TEXT(), 0.08) } else { BUTTON() });
+        let hover = self.anim(("icon", r.x as i32, r.w as i32), (self.hover(r) || self.focused(r)) as u8 as f32);
+        rrect(r.x, r.y, r.w, r.h, 11.0, mix(BUTTON(), TEXT(), 0.08 * hover));
         draw_icon(r.x + r.w / 2.0, r.y + r.h / 2.0, TEXT());
         self.tap(r)
     }
 
-    pub(super) fn draw_header(&mut self, sw: f32) {
-        draw_rectangle(0.0, 0.0, sw, HEADER_H, BG());
-        if let Some(t) = self.logo() {
-            draw_texture_ex(&t, 24.0, 16.0, WHITE, DrawTextureParams { dest_size: Some(vec2(32.0, 32.0)), ..Default::default() });
-        }
-        self.bold_text("KlikCore 2", 66.0, 41.0, 24, TEXT());
-        let idle = self.busy.is_none();
-
-        let menu_btn = Rect::new(sw - 24.0 - 40.0, 14.0, 40.0, 36.0);
-        let add_btn = Rect::new(menu_btn.x - 10.0 - 92.0, 14.0, 92.0, 36.0);
-        if self.icon_button(menu_btn, draw_dots) {
-            let mut items = if cfg!(target_os = "android") {
-                vec![("Play log and stats", MenuAction::PlayLog)]
-            } else {
-                vec![("Steam games", MenuAction::SteamGames), ("Play log and stats", MenuAction::PlayLog), ("Tests", MenuAction::Tests), ("Check all games' compatibility", MenuAction::CheckAllCompat), ("Open data folder", MenuAction::DataFolder)]
-            };
-            if self.sync.is_some() {
-                items.insert(0, ("Devices and sync", MenuAction::Devices));
-            }
-            items.push(("Settings", MenuAction::AppSettings));
-            self.open_menu(menu_btn.x + menu_btn.w, menu_btn.y + menu_btn.h + 6.0, items, true);
-        }
-        if self.button(add_btn, "     Add", true, idle) {
-            let mut items = if cfg!(target_os = "android") {
-                vec![("Get games from a paired device", MenuAction::GetGames)]
-            } else {
-                vec![("Add a game...", MenuAction::AddGame), ("Add a folder of games...", MenuAction::AddFolder)]
-            };
-            if !cfg!(target_os = "android") && self.sync.is_some() {
-                items.push(("Get games from a paired device", MenuAction::GetGames));
-            }
-            if self.has_steam {
-                items.push(("Find games in Steam", MenuAction::SteamGames));
-            }
-            self.open_menu(add_btn.x + add_btn.w, add_btn.y + add_btn.h + 6.0, items, true);
-        }
-        draw_plus(add_btn.x + 24.0, add_btn.y + add_btn.h / 2.0, 6.0, Color::new(0.1, 0.06, 0.02, 1.0));
-
-        // A newer release: a pill left of the buttons.
-        let mut right = add_btn.x - 12.0;
-        if let Some(r) = self.update.clone() {
-            let label = if self.updating { format!("Updating to v{}...", r.version) } else { format!("Update to v{}", r.version) };
-            let w = self.bold_width(&label, 16) + 28.0;
-            let rect = Rect::new(right - w, 14.0, w, 36.0);
-            if self.button(rect, &label, false, !self.updating) {
-                self.updating = true;
-                self.busy = Some(format!("Downloading KlikCore v{}...", r.version));
-                let tx = self.tx.clone();
-                std::thread::spawn(move || {
-                    #[cfg(target_os = "android")]
-                    let result = {
-                        let status = tx.clone();
-                        update::install_android(&r, move |s| {
-                            let _ = status.send(Msg::Status(s));
-                        })
-                        .map(|_| std::path::PathBuf::new())
-                    };
-                    #[cfg(not(target_os = "android"))]
-                    let result = update::install(&r);
-                    let _ = tx.send(Msg::UpdateInstalled(result));
-                });
-            }
-            right = rect.x - 12.0;
-        }
-
-        // Search: typing anywhere in the library filters it.
-        let x0 = 66.0 + self.bold_width("KlikCore 2", 24) + 36.0;
-        let w = (right - 12.0 - x0).min(380.0);
-        if w > 150.0 && self.library_view() {
-            let r = Rect::new(x0, 14.0, w, 36.0);
-            // Phones: tapping the search box brings up the on-screen keyboard.
-            #[cfg(target_os = "android")]
-            if self.tap(r) {
-                macroquad::miniquad::window::show_keyboard(true);
-            }
-            rrect(r.x, r.y, r.w, r.h, 18.0, CARD());
-            draw_circle_lines(r.x + 20.0, r.y + 17.0, 6.0, 1.6, MUTED());
-            draw_line(r.x + 24.5, r.y + 21.5, r.x + 29.0, r.y + 26.0, 1.8, MUTED());
-            if self.search.is_empty() {
-                self.text("Type to search", r.x + 38.0, r.y + 24.0, 16, MUTED());
-            } else {
-                let shown = self.fit(&self.search, 16, r.w - 60.0);
-                self.text(&shown, r.x + 38.0, r.y + 24.0, 16, TEXT());
-                if (get_time() * 2.0) as i64 % 2 == 0 {
-                    let cx = r.x + 38.0 + self.text_width(&shown, 16) + 2.0;
-                    draw_rectangle(cx, r.y + 10.0, 1.5, 17.0, TEXT());
-                }
-            }
-        }
-        draw_line(0.0, HEADER_H - 0.5, sw, HEADER_H - 0.5, 1.0, mix(BG(), TEXT(), 0.06));
-    }
-
-    /// The library screen is showing (no panel open).
-    pub(super) fn library_view(&self) -> bool {
+    /// No page is open over the tabs.
+    fn no_page(&self) -> bool {
         self.steam_confirm.is_none() && !self.steam_panel && self.settings_panel.is_none() && !self.show_log && !self.devices_page && self.app_settings.is_none() && self.extra.is_none()
     }
 
-    fn open_menu(&mut self, right: f32, y: f32, items: Vec<(&'static str, MenuAction)>, align_right: bool) {
+    /// The library is showing (no page open).
+    pub(super) fn library_view(&self) -> bool {
+        self.no_page() && self.game_page.is_none() && self.tab == super::shell::Tab::Library
+    }
+
+    pub(super) fn home_view(&self) -> bool {
+        self.no_page() && self.game_page.is_none() && self.tab == super::shell::Tab::Home
+    }
+
+    pub(super) fn open_menu(&mut self, right: f32, y: f32, items: Vec<(&'static str, MenuAction)>, align_right: bool) {
         let w = self.menu_width(&items);
         let x = if align_right { right - w } else { right };
-        self.menu = Some(Menu { x, y, items, fresh: true });
+        // Menus are drawn over the whole window.
+        self.menu = Some(Menu { x: x + super::ui::inset().0, y, items, fresh: true });
+        self.nav.focus = None;
     }
 
     fn menu_width(&self, items: &[(&str, MenuAction)]) -> f32 {
-        items.iter().map(|(l, _)| self.text_width(l, 16)).fold(0.0, f32::max).max(160.0) + 40.0
+        items.iter().map(|(l, _)| self.text_width(l, 16)).fold(0.0, f32::max).max(160.0) + 44.0
     }
 
-    /// Keyboard in the library: type to search, arrows / Enter to pick and play.
-    fn library_keys(&mut self) -> Option<(usize, u8)> {
+    /// Keyboard in the library: type to search.
+    fn library_keys(&mut self) {
         if self.block_input {
             while get_char_pressed().is_some() {}
-            return None;
+            return;
         }
         while let Some(c) = get_char_pressed() {
-            if !c.is_control() {
+            if !c.is_control() && !(c == ' ' && self.search.is_empty()) {
                 self.search.push(c);
-                self.scroll = 0.0;
+                self.jump_to(0.0);
             }
         }
         if is_key_pressed(KeyCode::Backspace) {
@@ -338,161 +283,261 @@ impl Launcher {
             #[cfg(target_os = "android")]
             macroquad::miniquad::window::show_keyboard(false);
         }
-        let cols = self.grid_cols.max(1) as isize;
-        for (k, d) in [(KeyCode::Left, -1), (KeyCode::Right, 1), (KeyCode::Up, -cols), (KeyCode::Down, cols)] {
-            if is_key_pressed(k) {
-                self.move_selection(d);
-            }
+        if self.pad_back {
+            self.go(super::shell::Place::Home);
         }
-        if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
-            return self.selected.map(|i| (i, ACT_PLAY));
-        }
-        None
     }
 
-    pub(super) fn draw_library(&mut self, sw: f32, sh: f32, pad_action: Option<(usize, u8)>) {
-        let mut action = pad_action.or(self.library_keys());
-        if self.entries.is_empty() {
-            self.draw_empty(sw, sh);
-            return;
-        }
-        let vis = self.visible();
-        if !vis.is_empty() && !self.selected.is_some_and(|s| vis.contains(&s)) {
-            self.selected = Some(vis[0]);
-        }
-        let panel_w = if sw < 900.0 { 300.0 } else { 360.0 };
-        let top = HEADER_H + TOOLBAR_H;
-        let grid_x = 24.0;
-        let grid_right = sw - 24.0 - panel_w - 24.0;
-        let grid_w = (grid_right - grid_x).max(MIN_CARD_W);
-        let cols = (((grid_w + GAP) / (MIN_CARD_W + GAP)).floor() as usize).max(1);
-        let card_w = ((grid_w - GAP * (cols - 1) as f32) / cols as f32).min(MAX_CARD_W);
-        let card_h = (card_w * 1.5).round();
-        let cell_h = card_h + TITLE_SPACE + GAP;
-        self.grid_cols = cols;
-
-        let rows = vis.len().div_ceil(cols);
-        let view_h = sh - top;
-        let max_scroll = (rows as f32 * cell_h + 24.0 - view_h).max(0.0);
-        let mouse = mouse();
-        if mouse.x < grid_right && !self.block_input {
-            self.scroll -= mouse_wheel().1 * 0.5;
-        }
-        if self.reveal {
-            self.reveal = false;
-            if let Some(k) = self.selected.and_then(|s| vis.iter().position(|&i| i == s)) {
-                let y = (k / cols) as f32 * cell_h;
-                if y < self.scroll {
-                    self.scroll = y;
-                } else if y + cell_h + 24.0 > self.scroll + view_h {
-                    self.scroll = y + cell_h + 24.0 - view_h;
-                }
+    /// Whether a game's file is there (asked of the disk every few seconds, not every frame).
+    pub(super) fn exists(&mut self, path: &Path) -> bool {
+        let now = get_time();
+        match self.present.get(path) {
+            Some((there, at)) if now - at < 4.0 => *there,
+            _ => {
+                let there = path.is_file();
+                self.present.insert(path.to_path_buf(), (there, now));
+                there
             }
         }
-        self.scroll = self.scroll.clamp(0.0, max_scroll);
+    }
 
+    pub(super) fn draw_library(&mut self) {
+        self.library_keys();
+        let (sw, sh) = (sw(), sh());
+        if self.entries.is_empty() {
+            return self.draw_empty(sw, sh);
+        }
+        let pad = if sw < 620.0 { 16.0 } else { 32.0 };
+        let vis = self.visible();
+        let w = sw - 2.0 * pad;
+        let mut action = None;
         if vis.is_empty() {
             let msg = if self.search.trim().is_empty() { "No games here yet: choose another filter, or add some.".to_string() } else { format!("No games match \"{}\"", self.search.trim()) };
-            let w = self.text_width(&msg, 18);
-            self.text(&msg, grid_x + (grid_w - w) / 2.0, top + 120.0, 18, MUTED());
+            let msg = self.fit(&msg, 17, w);
+            self.text(&msg, pad + (w - self.text_width(&msg, 17)) / 2.0, BAR_H + 120.0, 17, MUTED());
         }
-        for (k, &i) in vis.iter().enumerate() {
-            let x = grid_x + (k % cols) as f32 * (card_w + GAP);
-            let y = top + 20.0 + (k / cols) as f32 * cell_h - self.scroll;
-            if y + cell_h < top || y > sh {
-                continue;
-            }
-            let card = Rect::new(x, y, card_w, card_h);
-            let hover = !self.block_input && card.contains(mouse) && mouse.y > top;
-            let selected = self.selected == Some(i);
-            if selected {
-                rrect(x - 4.0, y - 4.0, card_w + 8.0, card_h + 8.0, 8.0, ACCENT());
-            }
-            let path = self.entries[i].path.clone();
-            let cover = self.art_for(i).0;
-            match cover {
-                Some(t) => draw_texture_ex(&t, x, y, WHITE, DrawTextureParams { dest_size: Some(vec2(card_w, card_h)), ..Default::default() }),
-                None => {
-                    rrect(x, y, card_w, card_h, 6.0, CARD());
-                    if let Some(t) = self.icon(&path) {
-                        let s = (card_w * 0.4).min(72.0);
-                        draw_texture_ex(&t, x + (card_w - s) / 2.0, y + (card_h - s) / 2.0, WHITE, DrawTextureParams { dest_size: Some(vec2(s, s)), ..Default::default() });
-                    }
+        let top = BAR_H + 14.0 - self.scroll;
+        let end;
+        if self.config.list {
+            let row = 72.0;
+            for (k, &i) in vis.iter().enumerate() {
+                let r = Rect::new(pad, top + k as f32 * row, w, row - 8.0);
+                // A little beyond the window, for the focus to move to.
+                if r.y + r.h < BAR_H - 120.0 || r.y > sh + 120.0 {
+                    continue;
+                }
+                if let Some(a) = self.list_row(i, r) {
+                    action = Some((i, a));
                 }
             }
-            if hover && !selected {
-                draw_rectangle(x, y, card_w, card_h, Color::new(1.0, 1.0, 1.0, 0.07));
-            }
-            let missing = !path.is_file();
-            let running = self.running.iter().any(|(p, _)| *p == path);
-            if missing || running {
-                let label = if missing { "File missing" } else { "Running" };
-                if missing {
-                    draw_rectangle(x, y, card_w, card_h, Color::new(0.0, 0.0, 0.0, 0.55));
+            end = top + vis.len() as f32 * row;
+        } else {
+            let cols = (((w + GAP) / (MIN_CARD_W + GAP)).floor() as usize).max(1);
+            let card_w = ((w - GAP * (cols - 1) as f32) / cols as f32).min(210.0);
+            let card_h = (card_w * 1.5).round();
+            let cell_h = card_h + TITLE_SPACE + GAP;
+            for (k, &i) in vis.iter().enumerate() {
+                let r = Rect::new(pad + (k % cols) as f32 * (card_w + GAP), top + (k / cols) as f32 * cell_h, card_w, card_h);
+                if r.y + cell_h < BAR_H - 200.0 || r.y > sh + 200.0 {
+                    continue;
                 }
-                let w = self.bold_width(label, 13) + 16.0;
-                rrect(x + 8.0, y + 8.0, w, 22.0, 11.0, if missing { DANGER() } else { ACCENT() });
-                self.bold_text(label, x + 16.0, y + 24.0, 13, Color::new(0.08, 0.05, 0.02, 1.0));
-            }
-            // Favourite star (top right): always for favourites, on hover to add one.
-            let fav = self.meta.is_favourite(&path);
-            let star = Rect::new(x + card_w - 34.0, y + 6.0, 28.0, 28.0);
-            if fav || hover {
-                draw_circle(star.x + 14.0, star.y + 14.0, 14.0, Color::new(0.0, 0.0, 0.0, 0.55));
-                draw_star(star.x + 14.0, star.y + 14.5, 9.0, if fav { WARN() } else { Color::new(1.0, 1.0, 1.0, 0.6) });
-            }
-            let mut star_hit = false;
-            if (fav || hover) && self.tap(star) {
-                self.meta.toggle_favourite(&path);
-                star_hit = true;
-            }
-            // Several versions of the game.
-            let versions = self.versions_of(i).len();
-            if versions > 1 {
-                let label = format!("{versions} versions");
-                let w = self.bold_width(&label, 12) + 14.0;
-                rrect(x + 6.0, y + 8.0, w, 20.0, 10.0, Color::new(0.0, 0.0, 0.0, 0.6));
-                // On the cover art, so white in either theme.
-                self.bold_text(&label, x + 13.0, y + 23.0, 12, WHITE);
-            }
-            // Compatibility (bottom left), once checked.
-            if let Some(c) = self.meta.get(&path).compat {
-                let (label, color) = if c.unsupported == 0 { ("Runs".to_string(), ACCENT()) } else { (format!("Partial: {}", c.unsupported), WARN()) };
-                let w = self.bold_width(&label, 12) + 14.0;
-                rrect(x + 6.0, y + card_h - 26.0, w, 20.0, 10.0, color);
-                self.bold_text(&label, x + 13.0, y + card_h - 11.0, 12, Color::new(0.08, 0.05, 0.02, 1.0));
-            }
-            let title = self.fit(&self.entries[i].title, 16, card_w);
-            self.text(&title, x, y + card_h + 22.0, 16, if selected { TEXT() } else { mix(TEXT(), MUTED(), 0.3) });
-            if let Some((secs, _)) = self.totals.get(&path.to_string_lossy().to_lowercase()) {
-                self.text(&format!("{} played", playlog::duration(*secs)), x, y + card_h + 40.0, 13, MUTED());
-            }
-            if !star_hit && mouse.y > top && self.tap(card) {
-                self.selected = Some(i);
-                let now = get_time();
-                if self.last_click.is_some_and(|(j, t)| j == i && now - t < 0.4) {
-                    action = Some((i, ACT_PLAY));
-                    self.last_click = None;
-                } else {
-                    self.last_click = Some((i, now));
+                if let Some(a) = self.cover_card(i, r, "grid") {
+                    action = Some((i, a));
                 }
             }
+            end = top + vis.len().div_ceil(cols) as f32 * cell_h;
         }
-
-        self.draw_toolbar(grid_x, HEADER_H + 14.0, grid_right);
-        if let Some(i) = self.selected.filter(|s| vis.contains(s)) {
-            if let Some(a) = self.draw_details(i, sw - 24.0 - panel_w, HEADER_H + 20.0, panel_w, sh - HEADER_H - 44.0) {
-                action = Some((i, a));
-            }
+        // Clicks on the bar aren't for the games under it.
+        if mouse().y < BAR_H && !self.nav.on {
+            action = None;
         }
+        self.draw_library_bar(pad, vis.len());
+        self.page_scroll(0.0, end - 10.0);
+        self.library_scroll = self.scroll;
         if let Some((i, a)) = action {
-            self.game_action(i, a);
+            self.card_action(i, a);
         }
+    }
+
+    /// Labels on a cover: missing, running, versions, compatibility.
+    fn badges(&mut self, i: usize) -> Vec<(String, Color, Color)> {
+        let path = self.entries[i].path.clone();
+        let mut v = Vec::new();
+        let dark = Color::new(0.0, 0.0, 0.0, 0.66);
+        if !self.exists(&path) {
+            v.push(("File missing".to_string(), DANGER(), WHITE));
+        }
+        if self.running.iter().any(|(p, _)| *p == path) {
+            v.push(("Running".to_string(), ACCENT(), ON_ACCENT));
+        }
+        let versions = self.versions_of(i).len();
+        if versions > 1 {
+            v.push((format!("{versions} versions"), dark, WHITE));
+        }
+        if let Some(c) = self.meta.get(&path).compat.filter(|c| c.unsupported > 0) {
+            v.push((format!("{} unsupported", c.unsupported), dark, WARN()));
+        }
+        v
+    }
+
+    /// A game's cover with its title: everything a game list shows. `list` tells apart the
+    /// same game shown twice.
+    pub(super) fn cover_card(&mut self, i: usize, r: Rect, list: &str) -> Option<CardHit> {
+        let path = self.entries[i].path.clone();
+        let m = mouse();
+        let over = self.hover(r);
+        let focused = self.focused(r);
+        if focused {
+            self.selected = Some(i);
+        }
+        let h = self.anim(("card", list, &path), (over || focused) as u8 as f32);
+        // Rises a little under the pointer.
+        let g = 3.0 * h;
+        let c = Rect::new(r.x - g, r.y - g * 1.5 - 2.0 * h, r.w + 2.0 * g, r.h + 3.0 * g);
+        shadow(c, 12.0, 12.0 + 16.0 * h, 0.30 + 0.2 * h);
+        match self.art_for(i).0 {
+            Some(t) => picture(&t, c, 12.0, WHITE),
+            None => {
+                rgradient(c, 12.0, mix(CARD(), TEXT(), 0.09), CARD());
+                if let Some(t) = self.icon(&path) {
+                    let s = (c.w * 0.42).min(76.0);
+                    draw_texture_ex(&t, c.x + (c.w - s) / 2.0, c.y + (c.h - s) / 2.0, WHITE, DrawTextureParams { dest_size: Some(vec2(s, s)), ..Default::default() });
+                }
+            }
+        }
+        super::ui::ring(Rect::new(c.x + 1.0, c.y + 1.0, c.w - 2.0, c.h - 2.0), 11.0, 1.0, Color::new(1.0, 1.0, 1.0, 0.07 + 0.12 * h));
+        let missing = !self.exists(&path);
+        if missing {
+            rrect(c.x, c.y, c.w, c.h, 12.0, Color::new(0.0, 0.0, 0.0, 0.55));
+        }
+        let mut by = c.y + 9.0;
+        for (label, bg, fg) in self.badges(i) {
+            let label = self.fit(&label, 12, c.w - 56.0);
+            let w = self.bold_width(&label, 12) + 16.0;
+            rrect(c.x + 9.0, by, w, 21.0, 10.5, bg);
+            self.bold_text(&label, c.x + 17.0, by + 15.0, 12, fg);
+            by += 25.0;
+        }
+        let mut hit = None;
+        // The star: always on favourites, on others when pointed at.
+        let fav = self.meta.is_favourite(&path);
+        let star = Rect::new(c.x + c.w - 37.0, c.y + 7.0, 30.0, 30.0);
+        if fav || h > 0.02 {
+            let a = if fav { 1.0 } else { h };
+            draw_circle(star.x + 15.0, star.y + 15.0, 14.0, Color::new(0.0, 0.0, 0.0, 0.55 * a));
+            draw_star(star.x + 15.0, star.y + 15.5, 8.5, if fav { Color::new(0.98, 0.76, 0.30, 1.0) } else { Color::new(1.0, 1.0, 1.0, 0.75 * a) });
+            if over && self.tap_area(star) {
+                hit = Some(CardHit::Star);
+            }
+        }
+        // Play straight away.
+        if h > 0.02 && !missing && !focused {
+            let p = Rect::new(c.x + c.w - 52.0, c.y + c.h - 52.0, 42.0, 42.0);
+            let hot = p.contains(m);
+            shadow(p, 21.0, 10.0, 0.4 * h);
+            rrect(p.x, p.y, p.w, p.h, 21.0, alpha(if hot { mix(ACCENT(), WHITE, 0.2) } else { ACCENT() }, h));
+            icon(Icon::Play, p.x + 20.5, p.y + 21.0, alpha(ON_ACCENT, h));
+            if self.tap_area(p) {
+                hit = Some(CardHit::Play);
+            }
+        }
+        let mut ty = r.y + r.h + 5.0;
+        for l in self.wrap(&self.entries[i].title, 15, r.w, 2) {
+            ty += 18.0;
+            self.bold_text(&l, r.x, ty, 15, mix(mix(TEXT(), MUTED(), 0.25), TEXT(), h));
+        }
+        let sub = match self.totals.get(&path.to_string_lossy().to_lowercase()) {
+            Some((secs, _)) => playlog::duration(*secs),
+            None => "Not played".to_string(),
+        };
+        self.text(&sub, r.x, ty + 18.0, 13, MUTED());
+        self.card_clicks(i, r).filter(|_| hit.is_none()).or(hit)
+    }
+
+    /// Clicks on a game wherever it's listed: open it, or its menu with the right button.
+    fn card_clicks(&mut self, _i: usize, r: Rect) -> Option<CardHit> {
+        let m = mouse();
+        if self.tap(r) {
+            return Some(CardHit::Open);
+        }
+        (self.hover(r) && is_mouse_button_pressed(MouseButton::Right)).then_some(CardHit::Menu(m.x, m.y))
+    }
+
+    fn list_row(&mut self, i: usize, r: Rect) -> Option<CardHit> {
+        let path = self.entries[i].path.clone();
+        let focused = self.focused(r);
+        if focused {
+            self.selected = Some(i);
+        }
+        let h = self.anim(("row", &path), (self.hover(r) || focused) as u8 as f32);
+        panel(r, 13.0);
+        rrect(r.x, r.y, r.w, r.h, 13.0, alpha(TEXT(), 0.045 * h));
+        let c = Rect::new(r.x + 9.0, r.y + 8.0, 48.0, 48.0);
+        match self.art_for(i).0 {
+            Some(t) => picture(&t, c, 9.0, WHITE),
+            None => {
+                if let Some(t) = self.icon(&path) {
+                    picture(&t, c, 9.0, WHITE);
+                }
+            }
+        }
+        let mut hit = None;
+        let play = Rect::new(r.x + r.w - 52.0, r.y + 12.0, 40.0, 40.0);
+        if self.exists(&path) {
+            rrect(play.x, play.y, play.w, play.h, 20.0, mix(BUTTON(), ACCENT(), h));
+            icon(Icon::Play, play.x + 19.5, play.y + 20.0, mix(TEXT(), ON_ACCENT, h));
+            if self.tap_area(play) {
+                hit = Some(CardHit::Play);
+            }
+        }
+        let star = Rect::new(play.x - 44.0, r.y + 16.0, 32.0, 32.0);
+        let fav = self.meta.is_favourite(&path);
+        if fav || h > 0.02 {
+            draw_star(star.x + 16.0, star.y + 16.5, 9.0, if fav { WARN() } else { alpha(MUTED(), 0.6 * h) });
+            if self.tap_area(star) {
+                hit = Some(CardHit::Star);
+            }
+        }
+        let mut right = star.x - 14.0;
+        if r.w > 620.0 {
+            for (label, _, fg) in self.badges(i) {
+                let w = self.bold_width(&label, 12) + 18.0;
+                right -= w;
+                rrect(right, r.y + 21.0, w, 22.0, 11.0, alpha(TEXT(), 0.07));
+                self.bold_text(&label, right + 9.0, r.y + 36.5, 12, if fg == WHITE { MUTED() } else if fg == ON_ACCENT { ACCENT() } else { fg });
+                right -= 8.0;
+            }
+        }
+        let title = self.fit(&self.entries[i].title, 16, right - c.x - c.w - 20.0);
+        self.bold_text(&title, c.x + c.w + 16.0, r.y + 28.0, 16, TEXT());
+        let sub = match self.totals.get(&path.to_string_lossy().to_lowercase()) {
+            Some((secs, last)) => format!("{} played, last {}", playlog::duration(*secs), super::home::when(last)),
+            None => "Not played yet".to_string(),
+        };
+        let sub = self.fit(&sub, 13, right - c.x - c.w - 20.0);
+        self.text(&sub, c.x + c.w + 16.0, r.y + 48.0, 13, MUTED());
+        self.card_clicks(i, r).filter(|_| hit.is_none()).or(hit)
+    }
+
+    /// `s` over at most `max` lines; the last is shortened if there is more.
+    pub(super) fn wrap(&self, s: &str, size: u16, w: f32, max: usize) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        let mut line = String::new();
+        for word in s.split_whitespace() {
+            let longer = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if !line.is_empty() && lines.len() + 1 < max && self.bold_width(&longer, size) > w {
+                lines.push(std::mem::replace(&mut line, word.to_string()));
+            } else {
+                line = longer;
+            }
+        }
+        lines.push(line);
+        lines.iter().map(|l| self.fit(l, size, w * 0.97)).collect()
     }
 
     /// No games yet: what to do.
-    fn draw_empty(&mut self, sw: f32, sh: f32) {
-        let cy = (sh + HEADER_H) / 2.0 - 60.0;
+    pub(super) fn draw_empty(&mut self, sw: f32, sh: f32) {
+        let cy = sh / 2.0 - 30.0;
         if let Some(t) = self.logo() {
             draw_texture_ex(&t, sw / 2.0 - 36.0, cy - 110.0, WHITE, DrawTextureParams { dest_size: Some(vec2(72.0, 72.0)), ..Default::default() });
         }
@@ -529,184 +574,46 @@ impl Launcher {
         }
     }
 
-    /// The selected game's panel. Returns ACT_PLAY / ACT_SETTINGS when clicked.
-    fn draw_details(&mut self, i: usize, x: f32, y: f32, w: f32, h: f32) -> Option<u8> {
-        draw_rectangle(x, y, w, h, CARD());
+    /// Everything that can be done with a game.
+    pub(super) fn game_menu(&mut self, i: usize, x: f32, y: f32) {
         let path = self.entries[i].path.clone();
-        let hero_h = (w * 0.45).round();
-        match self.art_for(i).1 {
-            Some(t) => {
-                // Crop the banner to the panel's shape, centred.
-                let (tw, th) = (t.width(), t.height());
-                let want = w / hero_h;
-                let src = if tw / th > want {
-                    let sw = th * want;
-                    Rect::new((tw - sw) / 2.0, 0.0, sw, th)
-                } else {
-                    let shh = tw / want;
-                    Rect::new(0.0, (th - shh) / 2.0, tw, shh)
-                };
-                draw_texture_ex(&t, x, y, WHITE, DrawTextureParams { dest_size: Some(vec2(w, hero_h)), source: Some(src), ..Default::default() });
-                // Fade into the panel.
-                let steps = 24;
-                let fade = hero_h * 0.55;
-                for s in 0..steps {
-                    let a = (s as f32 + 1.0) / steps as f32;
-                    let sy = y + hero_h - fade + fade * s as f32 / steps as f32;
-                    draw_rectangle(x, sy, w, fade / steps as f32 + 0.5, Color::new(CARD().r, CARD().g, CARD().b, a * a));
-                }
-            }
-            None => {
-                if let Some(t) = self.icon(&path) {
-                    draw_texture_ex(&t, x + 24.0, y + 24.0, WHITE, DrawTextureParams { dest_size: Some(vec2(64.0, 64.0)), ..Default::default() });
-                }
-            }
-        }
-        let pad = 24.0;
-        let inner = w - 2.0 * pad;
-        let mut ty = y + hero_h - 6.0;
-        // Title, up to two lines.
-        let title = self.entries[i].title.clone();
-        let mut lines: Vec<String> = Vec::new();
-        let mut line = String::new();
-        for word in title.split_whitespace() {
-            let cand = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if !line.is_empty() && self.bold_width(&cand, 26) > inner {
-                lines.push(std::mem::take(&mut line));
-                line = word.to_string();
-            } else {
-                line = cand;
-            }
-        }
-        lines.push(line);
-        if lines.len() > 2 {
-            let rest = lines[1..].join(" ");
-            lines.truncate(1);
-            lines.push(rest);
-        }
-        for l in &lines {
-            let l = self.fit(l, 26, inner);
-            self.bold_text(&l, x + pad, ty, 26, TEXT());
-            ty += 32.0;
-        }
-        let stats = match self.totals.get(&path.to_string_lossy().to_lowercase()) {
-            Some((secs, last)) => format!("Played {}  -  last {last}", playlog::duration(*secs)),
-            None => "Not played yet".to_string(),
-        };
-        let stats = self.fit(&stats, 15, inner);
-        self.text(&stats, x + pad, ty - 6.0, 15, MUTED());
-        ty += 18.0;
-        // Versions of the game: which one shows and plays.
-        let versions = self.versions_of(i);
-        if versions.len() > 1 {
-            let mut cx = x + pad;
-            let mut chosen = None;
-            for &k in &versions {
-                let label = super::meta::version_label(&self.entries[k].title);
-                let label = self.fit(&label, 13, inner * 0.6);
-                let cw = self.bold_width(&label, 13) + 20.0;
-                if cx + cw > x + w - pad {
-                    break;
-                }
-                let r = Rect::new(cx, ty - 14.0, cw, 24.0);
-                let on = k == i;
-                rrect(r.x, r.y, r.w, r.h, 12.0, if on { ACCENT() } else { BUTTON() });
-                self.bold_text(&label, r.x + 10.0, r.y + 17.0, 13, if on { Color::new(0.08, 0.05, 0.02, 1.0) } else { TEXT() });
-                if !on && self.tap(r) {
-                    chosen = Some(k);
-                }
-                cx += cw + 6.0;
-            }
-            ty += 30.0;
-            if let Some(k) = chosen {
-                let g = super::meta::version_group(&self.entries[k].title);
-                let p = self.entries[k].path.clone();
-                self.meta.set_preferred(&g, &p);
-                self.selected = Some(k);
-            }
-        }
-        // Compatibility, with a button to (re)check.
-        let checking = self.checking.contains(&path);
-        let (compat, color) = match (checking, self.meta.get(&path).compat) {
-            (true, _) => ("Checking every screen...".to_string(), ACCENT()),
-            (_, Some(c)) if c.unsupported == 0 => ("Runs: nothing unsupported".to_string(), ACCENT()),
-            (_, Some(c)) => (format!("{} unsupported feature{}", c.unsupported, if c.unsupported == 1 { "" } else { "s" }), WARN()),
-            (_, None) => ("Compatibility not checked yet".to_string(), MUTED()),
-        };
-        let check = Rect::new(x + w - pad - 70.0, ty - 12.0, 70.0, 26.0);
-        let compat = self.fit(&compat, 14, inner - 80.0);
-        self.text(&compat, x + pad, ty + 6.0, 14, color);
-        if path.is_file() && self.button(check, "Check", false, !checking) {
-            self.check_compat(i);
-        }
-        ty += 26.0;
-
         let missing = !path.is_file();
-        let running = self.running.iter().any(|(p, _)| *p == path);
-        let play = Rect::new(x + pad, ty, inner, 50.0);
-        let label = if missing { "File not found" } else if running { "Running" } else { "Play" };
-        let mut result = None;
-        let shown = if !missing && !running { format!("      {label}") } else { label.to_string() };
-        if self.button(play, &shown, true, !missing && !running) {
-            result = Some(ACT_PLAY);
+        let mut items = vec![("Settings", MenuAction::GameSettings(i))];
+        items.push((if self.meta.is_favourite(&path) { "Remove from favourites" } else { "Add to favourites" }, MenuAction::Favourite(i)));
+        items.push(("Collections...", MenuAction::Collections(i)));
+        if !missing {
+            items.push(("Check compatibility", MenuAction::CheckCompat(i)));
         }
-        if !missing && !running {
-            let lw = self.bold_width(&shown, 16);
-            let cx = play.x + (play.w - lw) / 2.0;
-            let cy = play.y + play.h / 2.0;
-            draw_triangle(vec2(cx, cy - 7.0), vec2(cx, cy + 7.0), vec2(cx + 12.0, cy), Color::new(0.1, 0.06, 0.02, 1.0));
+        items.push(("Screenshots", MenuAction::Screenshots(i)));
+        items.push(("Report a problem", MenuAction::Report(i)));
+        if self.has_steam && !missing {
+            items.push(("Add to Steam", MenuAction::ToSteam(i)));
         }
-        ty += 62.0;
-        let more = Rect::new(x + w - pad - 50.0, ty, 50.0, 40.0);
-        let settings = Rect::new(x + pad, ty, inner - 60.0, 40.0);
-        if self.button(settings, "Settings", false, true) {
-            result = Some(ACT_SETTINGS);
+        if !missing {
+            items.push((if cfg!(target_os = "android") { "Add to home screen" } else { "Desktop shortcut" }, MenuAction::Shortcut(i)));
         }
-        if self.icon_button(more, draw_dots) {
-            let mut items = Vec::new();
-            items.push((if self.meta.is_favourite(&path) { "Remove from favourites" } else { "Add to favourites" }, MenuAction::Favourite(i)));
-            items.push(("Collections...", MenuAction::Collections(i)));
-            if !missing {
-                items.push(("Check compatibility", MenuAction::CheckCompat(i)));
-            }
-            items.push(("Screenshots", MenuAction::Screenshots(i)));
-            items.push(("Report a problem", MenuAction::Report(i)));
-            if self.has_steam && !missing {
-                items.push(("Add to Steam", MenuAction::ToSteam(i)));
-            }
-            if !missing {
-                items.push((if cfg!(target_os = "android") { "Add to home screen" } else { "Desktop shortcut" }, MenuAction::Shortcut(i)));
-            }
-            if !cfg!(target_os = "android") {
-                items.push(("Mods folder", MenuAction::Mods(i)));
-                items.push(("Open game folder", MenuAction::GameFolder(i)));
-            }
-            if !missing && super::upscale::supported() && self.upscaling.is_none() {
-                if super::upscale::has_pack(&path) {
-                    items.push(("Repair AI upscale pack", MenuAction::RepairUpscale(i)));
-                    items.push(("Remove AI upscale pack", MenuAction::RemoveUpscale(i)));
-                } else {
-                    items.push(("Make AI upscale pack", MenuAction::Upscale(i, super::upscale::Style::Auto)));
-                }
-            }
-            if !cfg!(target_os = "android") {
-                items.push(("Choose cover picture...", MenuAction::CustomArt(i, "cover")));
-                items.push(("Choose banner picture...", MenuAction::CustomArt(i, "hero")));
-                if super::covers::has_custom(&path) {
-                    items.push(("Remove my pictures", MenuAction::RemoveCustomArt(i)));
-                }
-            }
-            items.push(("Refresh artwork", MenuAction::RefreshArt(i)));
-            items.push(("Remove from library", MenuAction::Remove(i)));
-            self.open_menu(more.x + more.w, more.y + more.h + 6.0, items, true);
+        if !cfg!(target_os = "android") {
+            items.push(("Mods folder", MenuAction::Mods(i)));
+            items.push(("Open game folder", MenuAction::GameFolder(i)));
         }
-        ty += 66.0;
-        if ty + 40.0 < y + h {
-            self.text("Location", x + pad, ty, 13, MUTED());
-            let p = self.fit_left(&path.display().to_string(), 14, inner);
-            self.text(&p, x + pad, ty + 20.0, 14, mix(TEXT(), MUTED(), 0.4));
+        if !missing && super::upscale::supported() && self.upscaling.is_none() {
+            if super::upscale::has_pack(&path) {
+                items.push(("Repair AI upscale pack", MenuAction::RepairUpscale(i)));
+                items.push(("Remove AI upscale pack", MenuAction::RemoveUpscale(i)));
+            } else {
+                items.push(("Make AI upscale pack", MenuAction::Upscale(i, super::upscale::Style::Auto)));
+            }
         }
-        result
+        if !cfg!(target_os = "android") {
+            items.push(("Choose cover picture...", MenuAction::CustomArt(i, "cover")));
+            items.push(("Choose banner picture...", MenuAction::CustomArt(i, "hero")));
+            if super::covers::has_custom(&path) {
+                items.push(("Remove my pictures", MenuAction::RemoveCustomArt(i)));
+            }
+        }
+        items.push(("Refresh artwork", MenuAction::RefreshArt(i)));
+        items.push(("Remove from library", MenuAction::Remove(i)));
+        self.open_menu(x, y, items, false);
     }
 
     /// `s` shortened at the start ("...end") to fit `max_w` pixels.
@@ -719,7 +626,7 @@ impl Launcher {
     }
 
     /// Cover and hero textures for a game; asks the art worker the first time.
-    fn art_for(&mut self, i: usize) -> (Option<Texture2D>, Option<Texture2D>) {
+    pub(super) fn art_for(&mut self, i: usize) -> (Option<Texture2D>, Option<Texture2D>) {
         let path = self.entries[i].path.clone();
         if let Some(a) = self.art.get(&path) {
             return a.clone();
@@ -738,6 +645,7 @@ impl Launcher {
                 let path = self.entries[i].path.clone();
                 let legacy = crate::runtime::files::default_save_root(&self.entries[i].title);
                 self.settings_panel = Some((i, Settings::for_game(&path, Some(&legacy))));
+                self.jump_to(0.0);
                 self.saves_status = None;
             }
             _ => {}
@@ -758,40 +666,13 @@ impl Launcher {
                     self.add_paths(files, "games from folder".into());
                 }
             }
-            MenuAction::SteamGames => {
-                self.devices_page = false;
-                self.steam_panel = true;
-                self.settings_panel = None;
-                self.app_settings = None;
-                self.extra = None;
-        self.extra = None;
-                self.show_log = false;
-            }
-            MenuAction::PlayLog => {
-                self.devices_page = false;
-                self.show_log = true;
-                self.steam_panel = false;
-                self.settings_panel = None;
-                self.app_settings = None;
-                self.extra = None;
-        self.extra = None;
-                self.scroll = 0.0;
-            }
+            MenuAction::SteamGames => self.go(super::shell::Place::Steam),
             MenuAction::DataFolder => self.open_data_folder(),
-            MenuAction::GetGames => self.open_get_games(),
-            MenuAction::Devices => {
-                self.games_chooser = false;
-                self.games_from_menu = false;
-                self.devices_page = true;
-                self.remote_games_for = None;
-                self.steam_panel = false;
-                self.settings_panel = None;
-                self.app_settings = None;
-                self.extra = None;
-        self.extra = None;
-                self.show_log = false;
-                self.scroll = 0.0;
+            MenuAction::GetGames => {
+                self.close_pages();
+                self.open_get_games();
             }
+            MenuAction::Devices => self.go(super::shell::Place::Devices),
             MenuAction::ToSteam(i) => {
                 if steam_shortcuts::steam_running() && !steam_shortcuts::in_gaming_mode() {
                     self.steam_confirm = Some(i);
@@ -876,14 +757,16 @@ impl Launcher {
             MenuAction::Report(i) => self.open_extra(super::extras::Extra::Report(i)),
             MenuAction::Tests => self.open_extra(super::extras::Extra::Tests),
             MenuAction::CheckAllCompat => self.check_all_compat(),
-            MenuAction::AppSettings => {
-                self.devices_page = false;
-                self.steam_panel = false;
-                self.settings_panel = None;
-                self.show_log = false;
-                self.app_settings = Some(Settings::defaults());
-                self.scroll = 0.0;
+            MenuAction::Theme => {
+                self.config.light = !self.config.light;
+                self.config.save();
             }
+            MenuAction::Sort(k) => {
+                self.config.sort = k;
+                self.config.save();
+                self.jump_to(0.0);
+            }
+            MenuAction::GameSettings(i) => self.game_action(i, ACT_SETTINGS),
             MenuAction::RepairUpscale(i) => {
                 let path = self.entries[i].path.clone();
                 self.upscaling = Some(path.clone());
@@ -908,38 +791,45 @@ impl Launcher {
                 let e = self.entries.remove(i);
                 library::save(&self.entries);
                 self.selected = None;
+                self.game_page = None;
+                self.jump_to(0.0);
                 self.say(format!("Removed {} from the library (the game files are untouched).", e.title));
             }
         }
     }
 
-    /// Pop-up menu and toasts, drawn over everything.
+    /// The pop-up menu, drawn over everything.
     pub(super) fn draw_overlays(&mut self, sw: f32, sh: f32) {
-        self.draw_toasts(sw, sh);
         let Some(mut m) = self.menu.clone() else { return };
         let w = self.menu_width(&m.items);
-        let item_h = 38.0;
+        // Shorter when there are many for the window.
+        let item_h = ((sh - 28.0) / m.items.len() as f32).min(37.0);
         let h = m.items.len() as f32 * item_h + 12.0;
         m.x = m.x.clamp(8.0, (sw - w - 8.0).max(8.0));
         if m.y + h > sh - 8.0 {
             m.y = (sh - 8.0 - h).max(8.0);
         }
-        rrect(m.x + 2.0, m.y + 4.0, w, h, 10.0, mix(BG(), Color::new(0.0, 0.0, 0.0, 1.0), 0.6));
-        rrect(m.x, m.y, w, h, 10.0, MENU());
+        let area = Rect::new(m.x, m.y, w, h);
+        shadow(area, 14.0, 26.0, 0.5);
+        rrect(m.x, m.y, w, h, 14.0, mix(MENU(), TEXT(), 0.08));
+        rrect(m.x + 1.0, m.y + 1.0, w - 2.0, h - 2.0, 13.0, MENU());
         let mouse = mouse();
         let mut chosen = None;
+        self.nav.layer.set(Layer::Over);
         for (k, (label, act)) in m.items.iter().enumerate() {
             let r = Rect::new(m.x + 6.0, m.y + 6.0 + k as f32 * item_h, w - 12.0, item_h);
-            let hover = r.contains(mouse);
+            let hover = r.contains(mouse) && !self.nav.on;
             if hover {
-                rrect(r.x, r.y, r.w, r.h, 6.0, mix(MENU(), TEXT(), 0.1));
+                rrect(r.x, r.y, r.w, r.h, 9.0, mix(MENU(), TEXT(), 0.09));
             }
             let c = if matches!(act, MenuAction::Remove(_)) { DANGER() } else { TEXT() };
-            self.text(label, r.x + 14.0, r.y + 25.0, 16, c);
-            if hover && is_mouse_button_released(MouseButton::Left) && !m.fresh {
+            self.text(label, r.x + 14.0, r.y + item_h / 2.0 + 5.5, 15, c);
+            let pressed = self.spot(r);
+            if (pressed || hover && is_mouse_button_released(MouseButton::Left)) && !m.fresh {
                 chosen = Some(*act);
             }
         }
+        self.nav.layer.set(Layer::Page);
         let inside = Rect::new(m.x, m.y, w, h).contains(mouse);
         let close = chosen.is_some()
             || is_key_pressed(KeyCode::Escape)
@@ -947,12 +837,15 @@ impl Launcher {
             || (!m.fresh && !inside && is_mouse_button_pressed(MouseButton::Left));
         m.fresh = false;
         self.menu = if close { None } else { Some(m) };
+        if self.menu.is_none() {
+            self.nav.focus = None;
+        }
         if let Some(a) = chosen {
             self.run_menu(a);
         }
     }
 
-    fn draw_toasts(&mut self, sw: f32, sh: f32) {
+    pub(super) fn draw_toasts(&mut self, sw: f32, sh: f32) {
         if self.steam_offer && self.busy.is_none() {
             self.draw_steam_offer(sh);
             return;
@@ -966,6 +859,7 @@ impl Launcher {
         if let (Some(s), Some((f, started))) = (&self.busy, self.upscale_progress) {
             let w = (sw - 40.0).min(460.0);
             let r = Rect::new(20.0, sh - 20.0 - 74.0, w, 74.0);
+            shadow(r, 14.0, 22.0, 0.4);
             rrect(r.x, r.y, r.w, r.h, 14.0, MENU());
             let title = self.fit(&self.upscale_title(), 15, w - 120.0);
             self.bold_text(&title, r.x + 16.0, r.y + 24.0, 15, TEXT());
@@ -992,6 +886,7 @@ impl Launcher {
             let s = self.fit(&s, 15, sw - 80.0);
             let w = self.text_width(&s, 15) + 32.0;
             let r = Rect::new(20.0, sh - 20.0 - 36.0, w, 36.0);
+            shadow(r, 18.0, 18.0, 0.4);
             rrect(r.x, r.y, r.w, r.h, 18.0, MENU());
             self.text(&s, r.x + 16.0, r.y + 23.0, 15, TEXT());
         }
