@@ -185,7 +185,7 @@ impl Launcher {
 
     fn draw_collections(&mut self, top: f32, i: usize) {
         let Some(e) = self.entries.get(i).cloned() else { return self.close_extra() };
-        let (mut p, close) = self.page_start(top, &format!("Collections: {}", e.title), "Group games your way. The library's chips show one collection at a time.");
+        let (mut p, close) = self.page_start(top, &format!("Collections: {}", e.title), "Group games your way. The library's filters show one collection at a time.");
         let all = self.meta.collections();
         let rows: Vec<(String, usize)> = all.iter().map(|c| (c.clone(), self.meta.in_collection(&e.path, c) as usize)).collect();
         if !rows.is_empty() {

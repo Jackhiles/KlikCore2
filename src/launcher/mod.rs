@@ -15,6 +15,7 @@ mod game_page;
 mod home;
 mod meta;
 mod pages;
+mod pointer;
 mod shell;
 mod ui;
 mod view;
@@ -99,6 +100,7 @@ pub mod playlog;
 use crate::render::settings::{Filter, Scaling, Settings};
 use library::Entry;
 use macroquad::prelude::*;
+use pointer::{is_mouse_button_down, is_mouse_button_pressed, is_mouse_button_released, mouse_position};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -201,7 +203,12 @@ pub(crate) fn sh() -> f32 {
 }
 
 pub(crate) fn mouse() -> Vec2 {
-    Vec2::from(mouse_position()) / ui_scale() - vec2(ui::inset().0, 0.0)
+    pointer_at() - vec2(ui::inset().0, 0.0)
+}
+
+/// The pointer from the window's corner, whatever is being drawn.
+fn pointer_at() -> Vec2 {
+    Vec2::from(mouse_position()) / ui_scale()
 }
 
 /// KlikCore's icon (assets/icon, drawn by make_icon.py) and the launcher's UI font
@@ -520,6 +527,8 @@ struct Launcher {
     games_from_menu: bool,
     /// Where the current press / touch started, whether it became a drag (which scrolls
     /// and cancels taps), and the scroll position when it started.
+    /// Where the button went down, from the window's corner: the sidebar and the page
+    /// measure from different places.
     press_pos: Option<Vec2>,
     dragging: bool,
     drag_scroll: f32,
@@ -820,16 +829,19 @@ impl Launcher {
 
     /// A click, for places inside something else that the focus shouldn't stop at.
     fn tap_area(&self, r: Rect) -> bool {
+        let from = vec2(ui::inset().0, 0.0);
+        // Only what shows: a page goes on beneath the bar at the bottom.
+        let shown = Rect::new(0.0, 0.0, sw(), sh());
         !self.block_input
             && !self.dragging
             && is_mouse_button_released(MouseButton::Left)
-            && self.press_pos.is_some_and(|p| r.contains(p))
+            && self.press_pos.is_some_and(|p| r.contains(p - from) && shown.contains(p - from))
             && r.contains(mouse())
     }
 
     /// Track presses and drags: dragging vertically scrolls whatever page is open.
     fn track_drag(&mut self) {
-        let m = mouse();
+        let m = pointer_at();
         if is_mouse_button_pressed(MouseButton::Left) {
             self.press_pos = Some(m);
             self.dragging = false;
@@ -1048,6 +1060,7 @@ impl Launcher {
     }
 
     fn draw(&mut self) {
+        pointer::step();
         self.shell_inset();
         let (sw, sh) = (sw(), sh());
         clear_background(BG());
@@ -1139,14 +1152,18 @@ impl Launcher {
     }
 
     /// Testing: the next step of KLIKCORE_LAUNCHER_STEPS, one every third of a second:
-    /// l r u d (move the focus), a b x y lb rb (the controller's buttons).
+    /// l r u d (move the focus), a b x y lb rb (the controller's buttons), or the mouse (see
+    /// pointer.rs): "click 60:130".
     fn scripted(&mut self) -> Option<(usize, u8)> {
         if self.script.is_empty() || get_time() < self.script_next {
             return None;
         }
-        self.script_next = get_time() + 0.35;
-        self.pad_seen = get_time();
         let step = self.script.remove(0);
+        let by_mouse = pointer::script(&step, ui_scale());
+        self.script_next = get_time() + if by_mouse { 0.8 } else { 0.35 };
+        if !by_mouse {
+            self.pad_seen = get_time();
+        }
         println!("{step}: page {:?}, focus {:?}", self.shown_page(), self.nav.focus.map(|f| f.0));
         match step.as_str() {
             "l" => self.nav.step = Some((-1.0, 0.0)),

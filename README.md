@@ -144,7 +144,8 @@ of a game runs at a time, and while a game started from the launcher is running,
 For testing, `KLIKCORE_LAUNCHER_SHOT=file.png` saves the launcher window once artwork has loaded and exits. With it:
 `KLIKCORE_LAUNCHER_PAGE=library|game|settings|steam|log|devices|app|tests|screenshots|report|collections|whatsnew` opens a page first,
 `KLIKCORE_LAUNCHER_SELECT=N` selects a game, `KLIKCORE_LAUNCHER_SCROLL=PX` scrolls, `KLIKCORE_LAUNCHER_SIZE=WxH` sets the
-window size, `KLIKCORE_LAUNCHER_STEPS=d,d,r,a` presses controller buttons (`l r u d a b y lb rb`), and
+window size, `KLIKCORE_LAUNCHER_STEPS=d,d,r,a` presses controller buttons (`l r u d a b y lb rb`) or uses the mouse
+(`click 60:133`, also `double`, `right`, `hover`), and
 `KLIKCORE_LAUNCHER_RUN_TESTS=1` runs the tests page's scenarios.
 
 **Library tools.** The bar above the covers sorts the library (recently played, name, most played) and filters it
