@@ -16,6 +16,7 @@ pub mod objects;
 pub mod old_inflate;
 pub mod properties;
 pub mod reader;
+pub mod shaders;
 pub mod sounds;
 
 use anyhow::{bail, Context, Result};
@@ -81,6 +82,8 @@ pub struct GameData {
     pub fonts: FontBank,
     /// Embedded binary files (0x2238): (original Windows path, file bytes).
     pub binary_files: Vec<(String, Blob)>,
+    /// Custom HLSL shaders compiled into the app (0x2243).
+    pub shaders: Vec<shaders::ShaderDef>,
 
     pub chunks: Vec<ChunkStat>,
     pub warnings: Vec<String>,
@@ -210,7 +213,7 @@ impl GameData {
             })
             .unwrap_or_default();
 
-        let objects = match decode_id(id::FRAME_ITEMS, &mut warnings) {
+        let mut objects = match decode_id(id::FRAME_ITEMS, &mut warnings) {
             Some(b) => objects::parse_frame_items(&b, unicode, build, old, &dec, &mut warnings)
                 .unwrap_or_else(|e| {
                     warnings.push(format!("object definitions: {e:#}"));
@@ -235,6 +238,15 @@ impl GameData {
                 Vec::new()
             }
         };
+        let shaders = decode_id(id::SHADERS, &mut warnings)
+            .map(|b| shaders::parse_shaders(&b))
+            .unwrap_or_default();
+        if let Some(b) = decode_id(id::OBJECT_SHADERS_2, &mut warnings) {
+            let refs = shaders::parse_object_shaders2(&b);
+            for (obj, sref) in objects.iter_mut().zip(refs.into_iter()) {
+                obj.shader = sref;
+            }
+        }
         let object_index = objects
             .iter()
             .enumerate()
@@ -306,7 +318,6 @@ impl GameData {
         } else {
             FontBank::parse(b, unicode, build)
         });
-
         let binary_files = decode_id(id::BINARY_FILES, &mut warnings)
             .map(|b| parse_binary_files(&b, unicode))
             .unwrap_or_default();
@@ -351,6 +362,7 @@ impl GameData {
             music,
             fonts,
             binary_files,
+            shaders,
             chunks: chunk_stats,
             warnings,
             icon: icon::from_pe(&file),

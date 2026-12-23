@@ -1817,8 +1817,15 @@ impl Runtime {
             // Parameterless display options (vsync / window mode): the viewer's own
             // settings decide those.
             (GAME, 19) | (GAME, 20) => {}
-            // Set a frame shader parameter: shaders aren't run.
-            (GAME, 33) => {}
+            // Set a frame shader parameter (name, value).
+            (GAME, 33) => {
+                let name = self.eval_param(a, 0, sel, None).as_string();
+                let v = self.eval_param(a, 1, sel, None);
+                match self.frame_shader_params.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                    Some(e) => e.1 = v,
+                    None => self.frame_shader_params.push((name, v)),
+                }
+            }
             // Fullscreen on (14) / off (15): the viewer applies it.
             (GAME, 14) => self.fullscreen_request = Some(true),
             (GAME, 15) => self.fullscreen_request = Some(false),
@@ -2189,6 +2196,16 @@ impl Runtime {
                 return;
             }
             if label.eq_ignore_ascii_case("ext:layer") && a.num == 129 {
+                let layer_name = self.eval_param(a, 0, sel, cur).as_string();
+                let param_name = self.eval_param(a, 1, sel, cur).as_string();
+                let val = self.eval_param(a, 2, sel, cur);
+                if let Some(layer) = self.layer_named(&layer_name) {
+                    let entry = self.layer_shader_params.entry(layer).or_default();
+                    match entry.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&param_name)) {
+                        Some(e) => e.1 = val,
+                        None => entry.push((param_name, val)),
+                    }
+                }
                 return;
             }
             // Mouse object: moving the real pointer (80 / 81) isn't done.

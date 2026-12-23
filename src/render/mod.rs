@@ -10,6 +10,7 @@ pub mod scene;
 pub mod gamepad;
 pub mod pad_source;
 pub mod settings;
+pub mod shaders;
 pub mod text;
 pub mod touch;
 
@@ -326,6 +327,7 @@ struct Offscreen {
     size: (u32, u32),
     main: RenderTarget,
     snapshot: RenderTarget,
+    layer_rt: RenderTarget,
     material: Option<Material>,
     blit: Option<Material>,
     /// Bicubic upscaling for the "enhanced" filter.
@@ -398,6 +400,7 @@ impl Offscreen {
             size: (w, h),
             main,
             snapshot: make(),
+            layer_rt: make(),
             material,
             blit,
         }
@@ -966,6 +969,7 @@ struct Viewer {
     rt: Runtime,
     textures: Textures,
     inks: InkMaterials,
+    custom_shaders: shaders::CustomShaders,
     fonts: text::Fonts,
     audio: audio_out::AudioOut,
     offscreen: Option<Offscreen>,
@@ -1583,15 +1587,20 @@ impl Viewer {
                 eprintln!("scene: layer {} at {:.0},{:.0} {} ink {} tint {:?}{} \"{}\"", i.layer, i.x, i.y, what, i.ink_effect, i.tint, if i.visible { "" } else { " hidden" }, i.label);
             }
         }
-        // Distortion effects need what's behind them as a texture: draw the game view
-        // into an off-screen target at native resolution, then scale it to the window.
+        // Distortion effects and custom Fusion 2.5+ shaders need an off-screen target at
+        // native resolution so background-reading shaders and layer/frame shaders work.
         let has_effect = scene
             .iter()
             .any(|i| matches!(i.visual, Visual::Effect { .. }) && (i.visible || self.show_hidden));
+        let has_custom_shaders = scene
+            .iter()
+            .any(|i| i.shader.is_some() && (i.visible || self.show_hidden))
+            || self.rt.frame().effect.is_some()
+            || self.rt.frame().layers.iter().any(|l| l.effect.is_some());
         let scaled = (present_size - view).abs().max_element() > 0.5;
         let stretched = self.settings.scaling == settings::Scaling::Stretch;
         let use_offscreen = !self.fit
-            && (has_effect || stretched || (scaled && self.settings.filter != settings::Filter::Sharp));
+            && (has_effect || has_custom_shaders || stretched || (scaled && self.settings.filter != settings::Filter::Sharp));
         // With a high-resolution pack the off-screen image is window-sized (one scale for
         // both axes; stretching is left to the final blit), so the pack's detail survives.
         let hi_res = use_offscreen && self.pack_scale > 1.01 && screen_scale > 1.0;
@@ -1644,62 +1653,116 @@ impl Viewer {
             })
             .collect();
 
-        for item in &scene {
-            let li = item.layer.min(layer_count - 1);
-            let (layer_visible, coef) = layer_info[li];
-            // While the game runs, partially scrolling layers have already moved their
-            // objects with the camera (see Runtime::center_display); the static viewer
-            // applies the layer's coefficient instead.
-            // While the game runs, objects that don't follow the frame and partially
-            // scrolling layers have already moved with the camera (Runtime::center_display);
-            // the static viewer applies the layer's coefficient instead.
-            let coef = if self.running {
-                Vec2::ONE
-            } else if item.fixed {
-                Vec2::ZERO
-            } else {
-                coef
-            };
+        let mut cursor = 0usize;
+        for li in 0..layer_count {
+            let start = cursor;
+            while cursor < scene.len() && scene[cursor].layer.min(layer_count - 1) == li {
+                cursor += 1;
+            }
+            let slice = &scene[start..cursor];
+            let (layer_visible, layer_coef) = layer_info[li];
             if self.layer_off.get(li).copied().unwrap_or(false)
                 || (!layer_visible && !self.show_hidden)
             {
                 continue;
             }
+            let layer_shader = self.rt.layer_shader(li);
+            let layer_ink = self.rt.layer_ink_effect(li);
+            let use_layer_rt = use_offscreen
+                && (layer_shader.is_some() || (layer_ink != 0 && layer_ink != 13))
+                && slice.iter().any(|it| it.visible || self.show_hidden);
+
             let mut fx = self.rt.layer_fx(li);
             for c in 0..3 {
                 fx.rgb[c] = (fx.rgb[c] as u16 * self.rt.frame_tint[c] as u16 / 255) as u8;
             }
-            let xf = Xform {
-                origin,
-                scroll: scroll * coef - vec2(fx.offset[0], fx.offset[1]),
-                scale,
-            };
-            let shown = item.visible || self.show_hidden;
-            if shown {
-                // A layer's opacity and tint (Layer object) multiply into its objects'.
-                if fx.alpha != 255 || fx.rgb != [255; 3] {
-                    let mut tinted = item.clone();
-                    for c in 0..3 {
-                        tinted.tint[c] = (tinted.tint[c] as u16 * fx.rgb[c] as u16 / 255) as u8;
-                    }
-                    tinted.tint[3] = (tinted.tint[3] as u16 * fx.alpha as u16 / 255) as u8;
-                    self.draw_item(&tinted, xf, view);
+
+            if use_layer_rt {
+                let off = self.offscreen.as_ref().expect("created");
+                set_camera(&off.camera(&off.layer_rt));
+                clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
+            }
+
+            for item in slice {
+                let coef = if self.running {
+                    Vec2::ONE
+                } else if item.fixed {
+                    Vec2::ZERO
                 } else {
-                    self.draw_item(item, xf, view);
+                    layer_coef
+                };
+                let xf = Xform {
+                    origin,
+                    scroll: scroll * coef - vec2(fx.offset[0], fx.offset[1]),
+                    scale,
+                };
+                let shown = item.visible || self.show_hidden;
+                if shown {
+                    if !use_layer_rt && (fx.alpha != 255 || fx.rgb != [255; 3]) {
+                        let mut tinted = item.clone();
+                        for c in 0..3 {
+                            tinted.tint[c] = (tinted.tint[c] as u16 * fx.rgb[c] as u16 / 255) as u8;
+                        }
+                        tinted.tint[3] = (tinted.tint[3] as u16 * fx.alpha as u16 / 255) as u8;
+                        self.draw_item(&tinted, xf, view, use_layer_rt);
+                    } else {
+                        self.draw_item(item, xf, view, use_layer_rt);
+                    }
+                }
+                if self.debug_boxes {
+                    self.draw_debug_box(item, xf);
                 }
             }
-            if self.debug_boxes {
-                self.draw_debug_box(item, xf);
+
+            if use_layer_rt {
+                let off = self.offscreen.as_ref().expect("created");
+                let (tw, th) = (off.size.0 as f32, off.size.1 as f32);
+                set_camera(&off.camera(&off.main));
+                let layer_tint = rgba([fx.rgb[0], fx.rgb[1], fx.rgb[2], fx.alpha]);
+                let bound = if let Some(sh) = &layer_shader {
+                    self.custom_shaders.bind(sh, None, off.size, None)
+                } else if let Some(m) = self.inks.for_effect(layer_ink) {
+                    gl_use_material(m);
+                    true
+                } else {
+                    false
+                };
+                let params = DrawTextureParams {
+                    dest_size: Some(vec2(tw, th)),
+                    flip_y: OFFSCREEN_FLIP_Y,
+                    ..Default::default()
+                };
+                draw_texture_ex(&off.layer_rt.texture, 0.0, 0.0, layer_tint, params);
+                if bound {
+                    gl_use_default_material();
+                }
             }
         }
 
         if use_offscreen {
             set_default_camera();
             let off = self.offscreen.as_ref().expect("created");
-            // Already at window resolution: a plain smooth blit (the upscaling filters are
-            // for enlarging the game's own resolution).
-            let filter = if hi_res { settings::Filter::Smooth } else { self.settings.filter };
-            off.present(&off.main, screen_origin, present_size, filter);
+            let frame_sh = self.rt.frame_shader();
+            if let Some(sh) = frame_sh.as_ref().filter(|s| s.name.eq_ignore_ascii_case("crt.fx")) {
+                if self.custom_shaders.bind_crt(sh, off.size) {
+                    off.main.texture.set_filter(FilterMode::Nearest);
+                    let params = DrawTextureParams {
+                        dest_size: Some(present_size),
+                        flip_y: OFFSCREEN_FLIP_Y,
+                        ..Default::default()
+                    };
+                    draw_texture_ex(&off.main.texture, screen_origin.x, screen_origin.y, WHITE, params);
+                    gl_use_default_material();
+                } else {
+                    let filter = if hi_res { settings::Filter::Smooth } else { self.settings.filter };
+                    off.present(&off.main, screen_origin, present_size, filter);
+                }
+            } else {
+                // Already at window resolution: a plain smooth blit (the upscaling filters are
+                // for enlarging the game's own resolution).
+                let filter = if hi_res { settings::Filter::Smooth } else { self.settings.filter };
+                off.present(&off.main, screen_origin, present_size, filter);
+            }
         }
         let (origin, scale) = (screen_origin, screen_scale);
 
@@ -1785,7 +1848,7 @@ impl Viewer {
         }
     }
 
-    fn draw_item(&mut self, item: &SceneItem, xf: Xform, view: Vec2) {
+    fn draw_item(&mut self, item: &SceneItem, xf: Xform, view: Vec2, active_layer_rt: bool) {
         let b = self.item_bounds(item);
         // Cull against the visible part of the world for this layer.
         let visible_world = Rect::new(xf.scroll.x, xf.scroll.y, view.x, view.y);
@@ -1829,6 +1892,39 @@ impl Viewer {
                             return;
                         }
                         _ => {}
+                    }
+                    if let Some(sh) = &item.shader {
+                        if shaders::needs_bkd_snapshot(sh) {
+                            if let Some(off) = &self.offscreen {
+                                let (tw, th) = (off.size.0 as f32, off.size.1 as f32);
+                                let target = if active_layer_rt { &off.layer_rt } else { &off.main };
+                                set_camera(&off.camera(&off.snapshot));
+                                off.blit(target, 0.0, 0.0, vec2(tw, th));
+                                set_camera(&off.camera(target));
+                                let bound = self.custom_shaders.bind(
+                                    sh,
+                                    Some(&off.snapshot.texture),
+                                    off.size,
+                                    Some(Rect::new(p.x, p.y, size.x, size.y)),
+                                );
+                                draw_texture_ex(&sp.tex, p.x, p.y, rgba(item.tint), params);
+                                if bound {
+                                    gl_use_default_material();
+                                }
+                                return;
+                            }
+                        } else {
+                            let fb = self
+                                .offscreen
+                                .as_ref()
+                                .map_or((view.x as u32, view.y as u32), |o| o.size);
+                            let bound = self.custom_shaders.bind(sh, None, fb, None);
+                            draw_texture_ex(&sp.tex, p.x, p.y, rgba(item.tint), params);
+                            if bound {
+                                gl_use_default_material();
+                            }
+                            return;
+                        }
                     }
                     let material = self.inks.for_effect(item.ink_effect);
                     if let Some(m) = material {
@@ -1982,9 +2078,10 @@ impl Viewer {
                 };
                 // Snapshot what has been drawn so far, then redraw this region distorted.
                 let (tw, th) = (off.size.0 as f32, off.size.1 as f32);
+                let target = if active_layer_rt { &off.layer_rt } else { &off.main };
                 set_camera(&off.camera(&off.snapshot));
-                off.blit(&off.main, 0.0, 0.0, vec2(tw, th));
-                set_camera(&off.camera(&off.main));
+                off.blit(target, 0.0, 0.0, vec2(tw, th));
+                set_camera(&off.camera(target));
                 let src = Rect::new(p.x, p.y, size.x, size.y);
                 let flip = OFFSCREEN_FLIP_Y;
                 let (v0, v1) = if flip {
@@ -2236,6 +2333,7 @@ pub async fn run(game: GameData, opts: ViewerOptions) {
         rt,
         textures: Textures::default(),
         inks: InkMaterials::new(),
+        custom_shaders: shaders::CustomShaders::new(),
         fonts: text::Fonts::default(),
         audio: audio_out::AudioOut::new(!opts.mute && opts.screenshot.is_none()),
         offscreen: None,

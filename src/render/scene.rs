@@ -83,6 +83,31 @@ impl EffectParams {
     }
 }
 
+/// Resolved custom HLSL shader attached to an item, layer, or frame.
+#[derive(Debug, Clone)]
+pub struct SceneShader {
+    pub name: String,
+    pub bg_tex: bool,
+    /// Resolved parameters: (name, float value, rgba color [0..1]).
+    pub params: Vec<(String, f32, [f32; 4])>,
+}
+
+impl SceneShader {
+    pub fn float(&self, name: &str, default: f32) -> f32 {
+        self.params
+            .iter()
+            .find(|(n, _, _)| n.eq_ignore_ascii_case(name))
+            .map_or(default, |(_, f, _)| *f)
+    }
+
+    pub fn color(&self, name: &str, default: [f32; 4]) -> [f32; 4] {
+        self.params
+            .iter()
+            .find(|(n, _, _)| n.eq_ignore_ascii_case(name))
+            .map_or(default, |(_, _, c)| *c)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SceneItem {
     pub layer: usize,
@@ -92,6 +117,8 @@ pub struct SceneItem {
     /// Multiplied into the image: RGB tint + opacity (0..=255).
     pub tint: [u8; 4],
     pub ink_effect: u16,
+    /// Custom HLSL shader (when ink_effect == 13 and assigned in ObjectShaders2).
+    pub shader: Option<SceneShader>,
     pub visible: bool,
     /// Backdrop-type objects sit behind sprites within their layer.
     pub background: bool,
