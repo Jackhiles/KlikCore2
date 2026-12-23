@@ -89,6 +89,8 @@ pub struct ObjectInfo {
     pub flags: u16,
     pub ink_effect: u32,
     pub ink_effect_param: u32,
+    /// Optional custom shader from ObjectShaders2 (0x2255).
+    pub shader: Option<super::shaders::ShaderRef>,
     /// Raw type-specific property block.
     pub properties: Option<Blob>,
     /// Decoded properties (shape, backdrop image, animations, ...).
@@ -147,6 +149,7 @@ pub fn parse_frame_items(
             flags: 0,
             ink_effect: 0,
             ink_effect_param: 0,
+            shader: None,
             properties: None,
             props: ObjectProperties::None,
         };
@@ -228,6 +231,7 @@ pub fn parse_split_objects(
             flags,
             ink_effect,
             ink_effect_param,
+            shader: None,
             properties: None,
             props: ObjectProperties::None,
         };

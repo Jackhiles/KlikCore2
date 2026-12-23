@@ -22,12 +22,19 @@ fn name_key(name: &str) -> String {
 pub fn register_font(bytes: Vec<u8>) -> Option<String> {
     let names = ttf_names(&bytes);
     let family = names.first().cloned()?;
-    let data = std::sync::Arc::new(bytes);
     let mut map = EMBEDDED.get_or_init(Default::default).lock().ok()?;
+    if map.contains_key(&name_key(&family)) {
+        return Some(family);
+    }
+    let data = std::sync::Arc::new(bytes);
     for n in names {
         map.insert(name_key(&n), data.clone());
     }
     Some(family)
+}
+
+pub fn has_embedded(face: &str) -> bool {
+    embedded(face).is_some()
 }
 
 fn embedded(face: &str) -> Option<std::sync::Arc<Vec<u8>>> {
@@ -207,7 +214,8 @@ impl Fonts {
         if let Some(f) = self.by_file.get(&key) {
             return Some(f.clone());
         }
-        let f = load_ttf_font_from_bytes(&data).ok()?;
+        let mut f = load_ttf_font_from_bytes(&data).ok()?;
+        f.set_filter(FilterMode::Nearest);
         self.by_file.insert(key, f.clone());
         Some(f)
     }
@@ -226,6 +234,9 @@ impl Fonts {
     pub fn styled(&mut self, g: &GameData, handle: Option<u32>, face: Option<&str>, bold: Option<bool>, italic: Option<bool>) -> Option<Font> {
         let entry = handle.and_then(|h| Self::entry(g, h));
         let name = face.map(str::to_string).or_else(|| entry.map(|e| e.face_name.clone())).unwrap_or_else(|| "arial".into());
+        if let Some(f) = self.embedded_font(&name) {
+            return Some(f);
+        }
         let b = bold.unwrap_or(entry.is_some_and(|e| e.weight >= 600));
         let i = italic.unwrap_or(entry.is_some_and(|e| e.italic));
         let path = find_font_file(&name, b, i).or_else(|| find_font_file(&name, b, false)).or_else(|| find_font_file(&name, false, false))?;
@@ -242,6 +253,11 @@ impl Fonts {
         let Some(h) = handle else { return (None, 16.0) };
         let entry = Self::entry(g, h);
         let size = entry.map_or(16.0, |e| (e.height.unsigned_abs() as f32).max(6.0));
+        if let Some(e) = entry {
+            if let Some(f) = self.embedded_font(&e.face_name) {
+                return (Some(f), size);
+            }
+        }
         if !self.loaded.contains_key(&h) {
             let font = entry.and_then(|e| {
                 let path = find_font_file(&e.face_name, e.weight >= 600, e.italic)
@@ -325,6 +341,6 @@ pub fn draw_text_box(
             color,
             ..Default::default()
         };
-        draw_text_ex(line, lx, top + ascent + line_h * i as f32, params);
+        draw_text_ex(line, lx.round(), (top + ascent + line_h * i as f32).round(), params);
     }
 }

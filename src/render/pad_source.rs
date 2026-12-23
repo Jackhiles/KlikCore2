@@ -19,6 +19,8 @@ pub struct PadState {
     pub buttons: HashSet<Button>,
     pub left: Vec2,
     pub right: Vec2,
+    /// Analog triggers (LT, RT) in 0.0..=1.0.
+    pub triggers: (f32, f32),
 }
 
 impl PadState {
@@ -55,22 +57,37 @@ impl PadReader {
         let g = self.gilrs.as_mut()?;
         while g.next_event().is_some() {}
         let pads: Vec<_> = g.gamepads().filter(|(_, p)| p.is_connected()).collect();
+        if pads.is_empty() {
+            return None;
+        }
         let virtual_pad = |name: &str| {
             let n = name.to_ascii_lowercase();
             n.contains("steam") && n.contains("virtual")
         };
-        let (_, p) = pads
+        let steam = pads
             .iter()
-            .find(|(_, p)| virtual_pad(p.name()) || virtual_pad(p.os_name()))
-            .or(pads.first())?;
-        let mut s = PadState {
-            left: vec2(p.value(Axis::LeftStickX), p.value(Axis::LeftStickY)),
-            right: vec2(p.value(Axis::RightStickX), p.value(Axis::RightStickY)),
-            ..Default::default()
+            .find(|(_, p)| virtual_pad(p.name()) || virtual_pad(p.os_name()));
+        let active: Vec<_> = match steam {
+            Some(sp) => vec![*sp],
+            None => pads,
         };
-        for b in ALL_BUTTONS {
-            if p.is_pressed(b) {
-                s.buttons.insert(b);
+        let mut s = PadState::default();
+        let pick_axis = |cur: f32, next: f32| if next.abs() > cur.abs() { next } else { cur };
+        for (_, p) in active {
+            let trig = |b: Button| -> f32 {
+                let v = p.button_data(b).map_or(0.0, |d| d.value()).clamp(0.0, 1.0);
+                if v > 0.01 { v } else if p.is_pressed(b) { 1.0 } else { 0.0 }
+            };
+            s.left.x = pick_axis(s.left.x, p.value(Axis::LeftStickX));
+            s.left.y = pick_axis(s.left.y, p.value(Axis::LeftStickY));
+            s.right.x = pick_axis(s.right.x, p.value(Axis::RightStickX));
+            s.right.y = pick_axis(s.right.y, p.value(Axis::RightStickY));
+            s.triggers.0 = s.triggers.0.max(trig(Button::LeftTrigger2));
+            s.triggers.1 = s.triggers.1.max(trig(Button::RightTrigger2));
+            for b in ALL_BUTTONS {
+                if p.is_pressed(b) {
+                    s.buttons.insert(b);
+                }
             }
         }
         Some(s)
@@ -184,6 +201,7 @@ mod xinput {
             let mut s = PadState {
                 left: vec2(axis(p.lx), axis(p.ly)),
                 right: vec2(axis(p.rx), axis(p.ry)),
+                triggers: (p.left_trigger as f32 / 255.0, p.right_trigger as f32 / 255.0),
                 ..Default::default()
             };
             for (bit, b) in BITS {

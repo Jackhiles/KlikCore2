@@ -13,6 +13,8 @@ pub struct Layer {
     pub background_count: u32,
     pub background_index: u32,
     pub name: String,
+    /// Optional layer effect from FrameLayerEffects (0x3345).
+    pub effect: Option<super::shaders::LayerEffect>,
 }
 
 impl Layer {
@@ -113,6 +115,8 @@ pub struct Frame {
     pub event_sheet: Events,
     /// 256-colour palette (palette-based games).
     pub palette: Option<Vec<[u8; 4]>>,
+    /// Optional whole-frame effect from FrameEffects (0x3349).
+    pub effect: Option<super::shaders::LayerEffect>,
 }
 
 impl Frame {
@@ -184,8 +188,18 @@ impl Frame {
                                 background_count: r.read_u32()?,
                                 background_index: r.read_u32()?,
                                 name: r.read_cstring(unicode)?,
+                                effect: None,
                             });
                         }
+                    }
+                    id::FRAME_LAYER_EFFECTS => {
+                        let effects = super::shaders::parse_frame_layer_effects(&body, f.layers.len());
+                        for (layer, eff) in f.layers.iter_mut().zip(effects.into_iter()) {
+                            layer.effect = eff;
+                        }
+                    }
+                    id::FRAME_EFFECTS => {
+                        f.effect = super::shaders::parse_frame_effect(&body);
                     }
                     id::FRAME_ITEM_INSTANCES => {
                         let n = r.read_u32()?;
@@ -228,6 +242,7 @@ impl Frame {
                 background_count: 0,
                 background_index: 0,
                 name: "Layer 1".into(),
+                effect: None,
             });
         }
         Ok(f)

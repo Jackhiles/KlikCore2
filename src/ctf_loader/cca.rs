@@ -275,6 +275,8 @@ pub fn load(file: Blob, path: PathBuf) -> Result<GameData> {
         sounds,
         music,
         fonts: Default::default(),
+        binary_files: Vec::new(),
+        shaders: Vec::new(),
         chunks: Vec::new(),
         warnings,
         icon: None,
@@ -348,7 +350,7 @@ fn read_frame(b: &[u8], f: usize, base: u16, ctx: &mut Ctx, objects: &mut Vec<Ob
         flags: 0,
         password: None,
         virtual_rect: None,
-        layers: vec![Layer { flags: Layer::VISIBLE, x_coefficient: 1.0, y_coefficient: 1.0, background_count: 0, background_index: 0, name: String::new() }],
+        layers: vec![Layer { flags: Layer::VISIBLE, x_coefficient: 1.0, y_coefficient: 1.0, background_count: 0, background_index: 0, name: String::new(), effect: None }],
         instances,
         fade_in: None,
         fade_out: None,
@@ -357,6 +359,7 @@ fn read_frame(b: &[u8], f: usize, base: u16, ctx: &mut Ctx, objects: &mut Vec<Ob
         events: None,
         event_sheet,
         palette: Some(palette),
+        effect: None,
     })
 }
 
@@ -384,7 +387,7 @@ fn read_objects(b: &[u8], start: usize, end: usize, base: u16, ctx: &mut Ctx, ob
         if !known || props_at + psz > end {
             // An object whose record has a different layout (e.g. a text object holding a
             // long text): keep its place in the numbering.
-            objects.push(ObjectInfo { handle: base + index, type_id: -1, kind: ObjectKind::Unknown(-1), name: cstr(b, n, 40), flags: 0, ink_effect: 0, ink_effect_param: 0, properties: None, props: ObjectProperties::None });
+            objects.push(ObjectInfo { handle: base + index, type_id: -1, kind: ObjectKind::Unknown(-1), name: cstr(b, n, 40), flags: 0, ink_effect: 0, ink_effect_param: 0, shader: None, properties: None, props: ObjectProperties::None });
             index += 1;
             n += 68;
             continue;
@@ -461,7 +464,7 @@ fn read_objects(b: &[u8], start: usize, end: usize, base: u16, ctx: &mut Ctx, ob
                 (kind, ObjectProperties::Common(Box::new(c)))
             }
         };
-        objects.push(ObjectInfo { handle, type_id: kind_id, kind, name, flags: 0, ink_effect: 0, ink_effect_param: 0, properties: None, props });
+        objects.push(ObjectInfo { handle, type_id: kind_id, kind, name, flags: 0, ink_effect: 0, ink_effect_param: 0, shader: None, properties: None, props });
         n += 74 + psz.max(1);
     }
 }

@@ -37,6 +37,7 @@ pub mod id {
     /// zlib-packed property blocks found through an offset table.
     pub const OBJECT_HEADERS_2: u16 = 0x2253;
     pub const OBJECT_NAMES_2: u16 = 0x2254;
+    pub const OBJECT_SHADERS_2: u16 = 0x2255;
     pub const OBJECT_PROPERTIES_2: u16 = 0x2256;
     pub const OBJECT_PROPERTY_OFFSETS_2: u16 = 0x2257;
     pub const EXE_ONLY: u16 = 0x2240;

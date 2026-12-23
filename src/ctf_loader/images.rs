@@ -380,14 +380,42 @@ impl ImageEntry {
         if self.lz4 {
             let mut r = ByteReader::new(&self.compressed);
             let size = r.read_u32()? as usize;
-            let mut data = lz4_block(r.rest(), size)?;
+            let data = lz4_block(r.rest(), size)?;
             let (w, h) = (self.width as usize, self.height as usize);
             let bpp = if self.graphic_mode == 8 { 4 } else { 3 };
-            data.resize(w * h * bpp, 0);
+            let color_len = w * h * bpp;
+            let arow = (w + 3) & !3;
+            let has_alpha_plane = self.flags & flags::ALPHA != 0
+                && data.len() >= color_len + arow * h;
             let mut px = vec![0u8; w * h * 4];
-            for (i, p) in data.chunks_exact(bpp).enumerate() {
-                let a = if bpp == 4 { p[3] } else { 255 };
-                px[i * 4..i * 4 + 4].copy_from_slice(&[p[2], p[1], p[0], a]);
+            if has_alpha_plane {
+                let alpha = &data[color_len..];
+                for y in 0..h {
+                    for x in 0..w {
+                        let ci = (y * w + x) * bpp;
+                        let o = (y * w + x) * 4;
+                        let p = &data[ci..ci + bpp];
+                        px[o..o + 4].copy_from_slice(&[p[2], p[1], p[0], alpha[y * arow + x]]);
+                    }
+                }
+            } else {
+                // Fusion 2.5+ mode 8 without ALPHA flag stores BGRX (byte 3 == 0);
+                // treat as opaque with transparent color key unless byte 3 carries real alpha.
+                let bgrx_zero = bpp == 4
+                    && data.len() >= color_len
+                    && data[3..color_len].iter().step_by(4).all(|&a| a == 0);
+                let [tr, tg, tb, _] = self.transparent;
+                for (i, p) in data[..color_len.min(data.len())].chunks_exact(bpp).enumerate() {
+                    let (r, g, b) = (p[2], p[1], p[0]);
+                    let a = if bpp == 4 && !bgrx_zero {
+                        p[3]
+                    } else if self.flags & flags::ALPHA == 0 && r == tr && g == tg && b == tb {
+                        0
+                    } else {
+                        255
+                    };
+                    px[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, a]);
+                }
             }
             return Ok(RgbaImage { width: w as u32, height: h as u32, pixels: px });
         }
@@ -520,5 +548,73 @@ mod tests {
         assert_eq!(quantize_key(7, [120, 120, 120, 0]), [123, 121, 123]);
         assert_eq!(quantize_key(6, [120, 120, 120, 0]), [123, 123, 123]);
         assert_eq!(quantize_key(4, [120, 120, 120, 0]), [120, 120, 120]);
+    }
+
+    fn lz4_literal_blob(raw: &[u8]) -> Blob {
+        // Encode a small literal-only LZ4 block: [uncompressed_len u32][token + ext][raw].
+        let mut out = Vec::new();
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        if raw.len() < 15 {
+            out.push((raw.len() as u8) << 4);
+        } else {
+            out.push(0xF0);
+            let mut rem = raw.len() - 15;
+            while rem >= 255 {
+                out.push(255);
+                rem -= 255;
+            }
+            out.push(rem as u8);
+        }
+        out.extend_from_slice(raw);
+        Blob::new(out)
+    }
+
+    fn lz4_entry(w: u16, h: u16, mode: u8, flags: u8, transparent: [u8; 4], raw: &[u8]) -> ImageEntry {
+        ImageEntry {
+            handle: 0,
+            width: w,
+            height: h,
+            graphic_mode: mode,
+            flags,
+            hotspot: (0, 0),
+            action_point: (0, 0),
+            transparent,
+            data_size: raw.len() as u32,
+            decompressed_size: raw.len() as u32,
+            compressed: lz4_literal_blob(raw),
+            decoded: None,
+            header_size: 0,
+            lz4: true,
+            old: false,
+            palette: None,
+            cca: None,
+        }
+    }
+
+    #[test]
+    fn lz4_mode8_separate_alpha_plane_uses_4byte_row_stride() {
+        // 3x2 mode 8 (BGRX): 24 bytes color + 2 rows of 4-byte-padded alpha (8 bytes).
+        let mut raw = Vec::new();
+        for i in 0..6u8 {
+            raw.extend_from_slice(&[i * 10, i * 20, i * 30, 0]); // B, G, R, X
+        }
+        raw.extend_from_slice(&[10, 20, 30, 0xFF]); // row 0 alpha + 1 pad byte
+        raw.extend_from_slice(&[40, 50, 60, 0xFF]); // row 1 alpha + 1 pad byte
+
+        let img = lz4_entry(3, 2, 8, flags::ALPHA, [0, 0, 0, 0], &raw).decode_rgba().unwrap();
+        assert_eq!(img.width, 3);
+        assert_eq!(img.height, 2);
+        // Pixel (0, 0): R=0, G=0, B=0, A=10; Pixel (2, 1) (idx 5): R=150, G=100, B=50, A=60.
+        assert_eq!(&img.pixels[0..4], &[0, 0, 0, 10]);
+        assert_eq!(&img.pixels[20..24], &[150, 100, 50, 60]);
+    }
+
+    #[test]
+    fn lz4_mode8_bgrx_without_alpha_flag_uses_colorkey() {
+        // 2x1 mode 8 without ALPHA flag: pixel 0 matches transparent key (255,0,255), pixel 1 opaque.
+        let raw = [255, 0, 255, 0, 10, 20, 30, 0]; // BGRX
+        let img = lz4_entry(2, 1, 8, 0, [255, 0, 255, 0], &raw).decode_rgba().unwrap();
+        assert_eq!(&img.pixels[0..4], &[255, 0, 255, 0]);
+        assert_eq!(&img.pixels[4..8], &[30, 20, 10, 255]);
     }
 }

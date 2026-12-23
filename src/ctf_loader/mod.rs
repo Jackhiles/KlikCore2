@@ -16,11 +16,13 @@ pub mod objects;
 pub mod old_inflate;
 pub mod properties;
 pub mod reader;
+pub mod shaders;
 pub mod sounds;
 
 use anyhow::{bail, Context, Result};
 use chunk::{id, read_chunk_list, ChunkDecoder, RawChunk};
-use reader::{decode_cstr, Blob, ByteReader};
+pub use reader::Blob;
+use reader::{decode_cstr, ByteReader};
 use std::path::{Path, PathBuf};
 
 pub use exe::{ContainerKind, PackFile};
@@ -78,6 +80,10 @@ pub struct GameData {
     pub sounds: SoundBank,
     pub music: SoundBank,
     pub fonts: FontBank,
+    /// Embedded binary files (0x2238): (original Windows path, file bytes).
+    pub binary_files: Vec<(String, Blob)>,
+    /// Custom HLSL shaders compiled into the app (0x2243).
+    pub shaders: Vec<shaders::ShaderDef>,
 
     pub chunks: Vec<ChunkStat>,
     pub warnings: Vec<String>,
@@ -207,7 +213,7 @@ impl GameData {
             })
             .unwrap_or_default();
 
-        let objects = match decode_id(id::FRAME_ITEMS, &mut warnings) {
+        let mut objects = match decode_id(id::FRAME_ITEMS, &mut warnings) {
             Some(b) => objects::parse_frame_items(&b, unicode, build, old, &dec, &mut warnings)
                 .unwrap_or_else(|e| {
                     warnings.push(format!("object definitions: {e:#}"));
@@ -232,6 +238,15 @@ impl GameData {
                 Vec::new()
             }
         };
+        let shaders = decode_id(id::SHADERS, &mut warnings)
+            .map(|b| shaders::parse_shaders(&b))
+            .unwrap_or_default();
+        if let Some(b) = decode_id(id::OBJECT_SHADERS_2, &mut warnings) {
+            let refs = shaders::parse_object_shaders2(&b);
+            for (obj, sref) in objects.iter_mut().zip(refs.into_iter()) {
+                obj.shader = sref;
+            }
+        }
         let object_index = objects
             .iter()
             .enumerate()
@@ -303,6 +318,9 @@ impl GameData {
         } else {
             FontBank::parse(b, unicode, build)
         });
+        let binary_files = decode_id(id::BINARY_FILES, &mut warnings)
+            .map(|b| parse_binary_files(&b, unicode))
+            .unwrap_or_default();
 
         let chunk_stats = chunks
             .iter()
@@ -343,9 +361,66 @@ impl GameData {
             sounds,
             music,
             fonts,
+            binary_files,
+            shaders,
             chunks: chunk_stats,
             warnings,
             icon: icon::from_pe(&file),
         })
+    }
+}
+
+fn parse_binary_files(body: &Blob, unicode: bool) -> Vec<(String, Blob)> {
+    let mut r = ByteReader::new(body);
+    let Ok(count) = r.read_u32() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let Ok(name_len) = r.read_u16() else { break };
+        let name = if unicode {
+            let Ok(bytes) = r.read_bytes(name_len as usize * 2) else { break };
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            let Ok(bytes) = r.read_bytes(name_len as usize) else { break };
+            String::from_utf8_lossy(bytes).into_owned()
+        };
+        let Ok(data_len) = r.read_u32() else { break };
+        let start = r.pos();
+        if r.skip(data_len as usize).is_err() {
+            break;
+        }
+        if let Ok(slice) = body.slice(start..start + data_len as usize) {
+            out.push((name, slice));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_binary_files_reads_unicode_and_ansi_entries() {
+        let name = r"C:\Font.ttf";
+        let payload = b"TTF!";
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        for u in name.encode_utf16() {
+            raw.extend_from_slice(&u.to_le_bytes());
+        }
+        raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw.extend_from_slice(payload);
+
+        let files = parse_binary_files(&Blob::new(raw), true);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, name);
+        assert_eq!(&files[0].1[..], payload);
     }
 }

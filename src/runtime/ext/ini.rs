@@ -67,8 +67,7 @@ impl Ini {
             .unwrap_or_default();
     }
 
-    fn save(&self, fs: &SaveFs) {
-        let Some(p) = &self.path else { return };
+    fn serialize(&self) -> String {
         let mut text = String::new();
         for (g, items) in &self.data {
             text.push_str(&format!("[{g}]\r\n"));
@@ -76,6 +75,12 @@ impl Ini {
                 text.push_str(&format!("{k}={v}\r\n"));
             }
         }
+        text
+    }
+
+    fn save(&self, fs: &SaveFs) {
+        let Some(p) = &self.path else { return };
+        let text = self.serialize();
         if let Err(e) = fs.write(p, text.as_bytes()) {
             // The sandboxed copy (the game's own path is never written).
             eprintln!("ini: cannot write {} (for {p}): {e}", fs.sandboxed(p).display());
@@ -281,6 +286,30 @@ impl Extension for IniPlus {
             }
             // Delete a group (a game's "delete save" button).
             28 => ini.delete(&arg_s(args, 0), None, fs),
+            // Load INI contents from a string (mode 0 = replace, non-zero = merge).
+            48 => {
+                let parsed = parse(&arg_s(args, 0));
+                if arg_i(args, 1) == 0 {
+                    ini.data = parsed;
+                } else {
+                    for (g, items) in parsed {
+                        for (k, v) in items {
+                            let gi = match ini.data.iter().position(|(eg, _)| eg.eq_ignore_ascii_case(&g)) {
+                                Some(i) => i,
+                                None => {
+                                    ini.data.push((g.clone(), Vec::new()));
+                                    ini.data.len() - 1
+                                }
+                            };
+                            let entries = &mut ini.data[gi].1;
+                            match entries.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(&k)) {
+                                Some(e) => e.1 = v,
+                                None => entries.push((k, v)),
+                            }
+                        }
+                    }
+                }
+            }
             _ => return false,
         }
         true
@@ -299,6 +328,8 @@ impl Extension for IniPlus {
                 })
             }
             8 => Some(self.get_value(&arg_s(args, 0), &arg_s(args, 1), args.get(2))),
+            // SaveToString$: serialize current INI data into a string.
+            25 => Some(Value::Str(self.ini.borrow().serialize())),
             _ => None,
         }
     }
@@ -318,5 +349,22 @@ mod tests {
         assert_eq!(ini.value("game", "MONEY"), Value::Int(150));
         assert_eq!(ini.string("GAME", "name"), Value::Str("Bob".into()));
         assert_eq!(ini.value("GAME", "missing"), Value::Int(0));
+    }
+
+    #[test]
+    fn ini_plus_save_to_string_and_load_from_string() {
+        let fs = SaveFs::new(std::path::Path::new("/game/a.exe"), std::path::PathBuf::from("S"));
+        let mut ext = IniPlus::from_data(None);
+        // LoadFromString (action 48), mode 0 = replace.
+        assert!(ext.action(48, &[Value::Str("[Sec]\r\na=10\r\nb=hi\r\n".into()), Value::Int(0)], &fs));
+        assert_eq!(ext.expression(8, &[Value::Str("Sec".into()), Value::Str("a".into())], &fs), Some(Value::Int(10)));
+        // SaveToString$ (expr 25).
+        let dumped = ext.expression(25, &[], &fs).unwrap().as_string();
+        assert!(dumped.contains("[Sec]") && dumped.contains("a=10") && dumped.contains("b=hi"));
+        // LoadFromString, mode 1 = merge (updates `a`, keeps `b`, adds `c`).
+        assert!(ext.action(48, &[Value::Str("[Sec]\r\na=20\r\nc=ok\r\n".into()), Value::Int(1)], &fs));
+        assert_eq!(ext.expression(8, &[Value::Str("Sec".into()), Value::Str("a".into())], &fs), Some(Value::Int(20)));
+        assert_eq!(ext.ini.borrow().string("Sec", "b"), Value::Str("hi".into()));
+        assert_eq!(ext.ini.borrow().string("Sec", "c"), Value::Str("ok".into()));
     }
 }

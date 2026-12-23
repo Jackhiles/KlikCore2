@@ -233,6 +233,16 @@ impl Gamepad {
             .map_or(Action::None, |(_, a)| *a)
     }
 
+    /// Poll the raw controller state without injecting keyboard/mouse events.
+    pub fn poll_raw(&mut self) -> Option<PadState> {
+        let p = self.reader.as_mut().and_then(|r| r.poll());
+        self.connected = p.is_some();
+        if p.is_none() {
+            self.cursor = None;
+        }
+        p
+    }
+
     /// Add the gamepad's input to `input` for frame `frame`. `view` is the game view size;
     /// `to_view` maps a window position into it and `scroll` is the frame's current scroll.
     pub fn apply(
@@ -243,15 +253,26 @@ impl Gamepad {
         to_view: impl Fn(Vec2) -> Vec2,
         scroll: Vec2,
     ) {
-        let Some(pad) = self.reader.as_mut().and_then(|r| r.poll()) else {
-            self.connected = false;
-            self.cursor = None;
+        let Some(pad) = self.poll_raw() else {
             return;
         };
+        self.apply_state(&pad, input, frame, view, to_view, scroll);
+    }
+
+    /// Apply a previously polled `PadState` to `input` (keyboard + virtual mouse mapping).
+    pub fn apply_state(
+        &mut self,
+        pad: &PadState,
+        input: &mut Input,
+        frame: usize,
+        view: Vec2,
+        to_view: impl Fn(Vec2) -> Vec2,
+        scroll: Vec2,
+    ) {
         self.connected = true;
         let pointer = self.pointer_frame(frame);
         self.update_legend(pointer);
-        self.buttons(&pad, input, pointer);
+        self.buttons(pad, input, pointer);
 
         // Left stick acts like the D-pad (in pointer frames it moves the cursor instead).
         let mut stick = HashSet::new();

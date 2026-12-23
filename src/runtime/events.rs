@@ -416,9 +416,15 @@ impl Runtime {
         self.eval_param(a, i, sel, cur).as_i32()
     }
 
-    /// Index parameter for alterable/global values: shorts are 0-based.
+    /// Index parameter for alterable/global values: shorts (49/50/59) are 0-based,
+    /// while GlobalValueExpression (code 52) is 1-based in Fusion 2.5 (matching expr -1/2).
     fn param_index(&self, a: &Ace, i: usize, sel: &Sel, cur: Option<(u16, usize)>) -> usize {
-        self.param_i(a, i, sel, cur).max(0) as usize
+        let v = self.param_i(a, i, sel, cur);
+        if a.params.get(i).is_some_and(|p| p.code == 52) {
+            (v - 1).max(0) as usize
+        } else {
+            v.max(0) as usize
+        }
     }
 
     fn param_colour(a: &Ace, i: usize) -> Option<[u8; 4]> {
@@ -668,6 +674,11 @@ impl Runtime {
                     continue;
                 }
                 GroupInfo::End => {
+                    if self.triggered_pass == Trigger::None && !self.end_of_frame_pass {
+                        if let Some(&gid) = ix.parents[gi].last() {
+                            self.group_just_activated.remove(&(gid as u32));
+                        }
+                    }
                     gi += 1;
                     continue;
                 }
@@ -1103,7 +1114,12 @@ impl Runtime {
                 let (cmp, rhs) = self.param_cmp(c, 1, sel, None);
                 Value::Str(self.global_string(idx)).compare(cmp, &rhs)
             }
-            (SYS, -23) => self.group_just_activated.contains(&(gi as u32)),
+            (SYS, -23) => self
+                .loop_events_index()
+                .parents
+                .get(gi)
+                .and_then(|p| p.last())
+                .is_some_and(|&gid| self.group_just_activated.contains(&(gid as u32))),
             (SYS, -26) => {
                 let chance = self.param_i(c, 0, sel, None).max(0) as u32;
                 let out_of = self.param_i(c, 1, sel, None).max(1) as u32;
@@ -1542,6 +1558,42 @@ impl Runtime {
             -21 => self.filter(oi, sel, neg, |rt, _, i| {
                 rt.instances[i].movement.path_finished
             }),
+            // Fusion 2.5+ fused multi-alterable-value + flag condition (param code 68, 76 bytes).
+            -25 if c.params.first().is_some_and(|p| p.code == 68) => {
+                let raw = match c.params.first().map(|p| &p.value) {
+                    Some(Param::Raw(b)) if b.len() >= 76 => b.as_slice(),
+                    _ => return neg,
+                };
+                let mask = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+                let flag_mask = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+                let flag_vals = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+                let mut checks: [_; 4] = std::array::from_fn(|_| (0usize, Comparison::Equal, Value::Int(0)));
+                let mut count = 0usize;
+                for s in 0..4 {
+                    let nib = (mask >> (s * 4)) & 0xF;
+                    if nib & 1 != 0 {
+                        let off = 12 + s * 16;
+                        let idx = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
+                        let cmp = Comparison::from_i16(u32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap()) as i16);
+                        let rhs = if nib & 4 != 0 {
+                            Value::Float(f64::from_le_bytes(raw[off + 8..off + 16].try_into().unwrap()))
+                        } else {
+                            Value::Int(i32::from_le_bytes(raw[off + 8..off + 12].try_into().unwrap()))
+                        };
+                        checks[count] = (idx, cmp, rhs);
+                        count += 1;
+                    }
+                }
+                self.filter(oi, sel, neg, |rt, _, i| {
+                    let inst = &rt.instances[i];
+                    if (inst.flags & flag_mask) != (flag_vals & flag_mask) {
+                        return false;
+                    }
+                    checks[..count]
+                        .iter()
+                        .all(|(idx, cmp, rhs)| inst.value(*idx).compare(*cmp, rhs))
+                })
+            }
             -24 | -25 => self.filter(oi, sel, neg, |rt, s, i| {
                 let bit = rt.param_i(c, 0, s, cur(i)) & 31;
                 let on = rt.instances[i].flags & (1 << bit) != 0;
@@ -1611,6 +1663,11 @@ impl Runtime {
                 let (cmp, v) = rt.param_cmp(c, 0, s, cur(i));
                 Value::Float(rt.instances[i].angle).compare(cmp, &v)
             }),
+            // Active: compare X scale (-83).
+            -83 if c.object_type == 2 => self.filter(oi, sel, neg, |rt, s, i| {
+                let (cmp, v) = rt.param_cmp(c, 0, s, cur(i));
+                Value::Float(rt.instances[i].scale_x).compare(cmp, &v)
+            }),
             -81 if c.object_type == 7 => self.filter(oi, sel, neg, |rt, s, i| {
                 let (cmp, v) = rt.param_cmp(c, 0, s, cur(i));
                 rt.instances[i].counter.compare(cmp, &v)
@@ -1667,8 +1724,8 @@ impl Runtime {
             (SYS, 43) => {}
             (SYS, 44) => self.child_break = true,
             // Execute external program (path, command line, flags).
-            // Load a font from a file: text uses installed fonts (or the default) instead.
-            (SYS, 25) => {}
+            // Extract (25) / release (26) embedded binary files: SaveFs reads them directly from chunk 0x2238.
+            (SYS, 25) | (SYS, 26) => {}
             (SYS, 22) => {
                 let path = self.eval_param(a, 0, sel, None).as_string();
                 let args = self.eval_param(a, 1, sel, None).as_string();
@@ -1754,13 +1811,21 @@ impl Runtime {
                 self.center_display(None, Some(y));
             }
             (GAME, 16) => {
-                self.frame_rate = self.eval_param(a, 0, sel, None).as_i32().clamp(1, 1000) as u32
+                let max_fps = super::max_fps_cap();
+                self.frame_rate = (self.eval_param(a, 0, sel, None).as_i32().clamp(1, 1000) as u32).min(max_fps);
             }
             // Parameterless display options (vsync / window mode): the viewer's own
             // settings decide those.
             (GAME, 19) | (GAME, 20) => {}
-            // Set a frame shader parameter: shaders aren't run.
-            (GAME, 33) => {}
+            // Set a frame shader parameter (name, value).
+            (GAME, 33) => {
+                let name = self.eval_param(a, 0, sel, None).as_string();
+                let v = self.eval_param(a, 1, sel, None);
+                match self.frame_shader_params.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                    Some(e) => e.1 = v,
+                    None => self.frame_shader_params.push((name, v)),
+                }
+            }
             // Fullscreen on (14) / off (15): the viewer applies it.
             (GAME, 14) => self.fullscreen_request = Some(true),
             (GAME, 15) => self.fullscreen_request = Some(false),
@@ -1772,6 +1837,9 @@ impl Runtime {
             (GAME, 23) => {
                 if let Some(Param::Colour(c)) = a.params.first().map(|p| &p.value) {
                     self.background_color = *c;
+                } else {
+                    let v = self.param_i(a, 0, sel, None);
+                    self.background_color = [(v & 255) as u8, ((v >> 8) & 255) as u8, ((v >> 16) & 255) as u8, 255];
                 }
             }
             (TIMER, 0) => self.timer_ms = self.eval_param(a, 0, sel, None).as_f64(),
@@ -2034,7 +2102,12 @@ impl Runtime {
                 self.loops.insert(key, s);
             }
             None => {
-                self.loops.remove(&key);
+                // Keep final loop index (equals `times` when not stopped early), matching
+                // Fusion 2.5 where post-loop events test `LoopIndex("name") >= N`.
+                if let Some(l) = self.loops.get_mut(&key) {
+                    l.index = i;
+                    l.stop = false;
+                }
             }
         }
     }
@@ -2123,6 +2196,16 @@ impl Runtime {
                 return;
             }
             if label.eq_ignore_ascii_case("ext:layer") && a.num == 129 {
+                let layer_name = self.eval_param(a, 0, sel, cur).as_string();
+                let param_name = self.eval_param(a, 1, sel, cur).as_string();
+                let val = self.eval_param(a, 2, sel, cur);
+                if let Some(layer) = self.layer_named(&layer_name) {
+                    let entry = self.layer_shader_params.entry(layer).or_default();
+                    match entry.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&param_name)) {
+                        Some(e) => e.1 = val,
+                        None => entry.push((param_name, val)),
+                    }
+                }
                 return;
             }
             // Mouse object: moving the real pointer (80 / 81) isn't done.
@@ -2214,13 +2297,23 @@ impl Runtime {
                 }
             }
             (_, 2) => {
+                // Fusion 2.5+ fuses consecutive SetX + SetY into action 2 with 2 params (x, y).
                 let x = self.eval_param(a, 0, sel, cur).as_f64();
-                let y = self.instances[idx].y;
+                let y = if a.params.len() >= 2 {
+                    self.eval_param(a, 1, sel, cur).as_f64()
+                } else {
+                    self.instances[idx].y
+                };
                 self.instances[idx].set_position(x, y);
             }
             (_, 3) => {
+                // Fusion 2.5+ fuses consecutive SetY + SetX into action 3 with 2 params (y, x).
                 let y = self.eval_param(a, 0, sel, cur).as_f64();
-                let x = self.instances[idx].x;
+                let x = if a.params.len() >= 2 {
+                    self.eval_param(a, 1, sel, cur).as_f64()
+                } else {
+                    self.instances[idx].x
+                };
                 self.instances[idx].set_position(x, y);
             }
             (_, 4) => {
@@ -2513,8 +2606,9 @@ impl Runtime {
                 self.instances[idx].font_face = (!face.trim().is_empty()).then_some(face);
             }
             (_, 51) => {
-                self.instances[idx].font_size =
-                    Some(self.eval_param(a, 0, sel, cur).as_f64().abs().max(1.0) as f32)
+                // Fusion "Set font size" passes points; convert to 96 DPI pixels (pt * 4 / 3).
+                let pt = self.eval_param(a, 0, sel, cur).as_f64().abs().max(1.0) as f32;
+                self.instances[idx].font_size = Some((pt * 4.0 / 3.0).round().max(1.0));
             }
             (_, 56) => {
                 if let Some(c) =
@@ -2767,6 +2861,15 @@ pub(super) fn player_index(object_info: u16) -> usize {
 /// "start of frame" when the frame begins, and input conditions ("upon pressing a key",
 /// "user clicks", "user clicks on an object") when the input arrives.
 fn trigger_kind(group: &EventGroup) -> Trigger {
+    // In Fusion, any event containing OR (filtered -24 / logical -25) is demoted from
+    // an immediate triggered event to a regular main-pass event so all OR branches run.
+    if group
+        .conditions
+        .iter()
+        .any(|c| c.object_type == SYS && matches!(c.num, -24 | -25))
+    {
+        return Trigger::None;
+    }
     match group.conditions.first() {
         Some(c) if c.negated() => Trigger::None,
         Some(c) if c.object_type == MOUSE && matches!(c.num, -1 | -5 | -6 | -7 | -9) => Trigger::Input,
@@ -2859,6 +2962,42 @@ mod tests {
         }
         assert!(s.contains(19.0, 7.0));
         assert!(!s.contains(21.0, 1.0));
+    }
+
+    #[test]
+    fn or_event_is_demoted_from_triggered_pass() {
+        use crate::ctf_loader::events::{Ace, EventGroup};
+        let ace = |object_type: i16, num: i16| Ace {
+            object_type,
+            num,
+            object_info: 0,
+            object_info_list: 0,
+            flags: 0,
+            other_flags: 0,
+            def_type: 0,
+            identifier: 0,
+            params: Vec::new(),
+        };
+        let triggered = EventGroup {
+            flags: 0,
+            conditions: vec![ace(MOUSE, -1)],
+            actions: Vec::new(),
+        };
+        assert_eq!(trigger_kind(&triggered), Trigger::Input);
+
+        let with_or = EventGroup {
+            flags: 0,
+            conditions: vec![ace(MOUSE, -1), ace(SYS, -24), ace(SYS, -1)],
+            actions: Vec::new(),
+        };
+        assert_eq!(trigger_kind(&with_or), Trigger::None);
+
+        let with_logical_or = EventGroup {
+            flags: 0,
+            conditions: vec![ace(MOUSE, -1), ace(SYS, -25), ace(SYS, -1)],
+            actions: Vec::new(),
+        };
+        assert_eq!(trigger_kind(&with_logical_or), Trigger::None);
     }
 }
 

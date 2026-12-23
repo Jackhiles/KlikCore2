@@ -33,6 +33,18 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use value::Value;
 
+/// Optional upper bound on game frame rate via `KLIKCORE_MAX_FPS` (useful on 60 Hz displays).
+pub(crate) fn max_fps_cap() -> u32 {
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("KLIKCORE_MAX_FPS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1000)
+            .clamp(1, 1000)
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameChange {
     Jump(usize),
@@ -273,7 +285,7 @@ pub struct Runtime {
     /// Native extension implementations, one per extension type (they persist across frames).
     /// Native extension state per object (two Ini objects keep separate files).
     exts: HashMap<u16, Box<dyn ext::Extension>>,
-    ext_shared: ext::Shared,
+    pub(crate) ext_shared: ext::Shared,
     /// State of "global" objects, carried into the next frame that has them.
     globals: HashMap<u16, GlobalObjectState>,
     /// True while running the "end of frame" events before a frame change.
@@ -309,6 +321,10 @@ pub struct Runtime {
     pub fullscreen_request: Option<bool>,
     /// The frame's colour tint (RGB, 255 = none), multiplied into everything drawn.
     pub frame_tint: [u8; 3],
+    /// Frame shader parameter overrides set via action (-3, 33).
+    pub frame_shader_params: Vec<(String, Value)>,
+    /// Per-layer shader parameter overrides set via Layer object action (36, 129).
+    pub layer_shader_params: HashMap<usize, Vec<(String, Value)>>,
 }
 
 /// What the Layer object changed about a layer.
@@ -349,7 +365,8 @@ impl Runtime {
         let files = files::SaveFs::new(
             &game.path,
             save_root.unwrap_or_else(|| files::default_save_root(&title)),
-        );
+        )
+        .with_binary_files(&game.binary_files);
         let mut qualifiers: HashMap<u16, Vec<u16>> = HashMap::default();
         for o in &game.objects {
             if let ObjectProperties::Common(c) = &o.props {
@@ -362,8 +379,9 @@ impl Runtime {
             game.header.window_width.max(1) as f64,
             game.header.window_height.max(1) as f64,
         );
+        let max_fps = max_fps_cap();
         let mut rt = Runtime {
-            frame_rate: game.header.frame_rate.clamp(1, 1000),
+            frame_rate: game.header.frame_rate.clamp(1, max_fps),
             global_values: game.global_values.iter().map(|&v| Value::Int(v)).collect(),
             global_strings: game.global_strings.clone(),
             score: [game.header.initial_score as i32; 4],
@@ -427,6 +445,8 @@ impl Runtime {
             for_each: Vec::new(),
             fullscreen_request: None,
             frame_tint: [255; 3],
+            frame_shader_params: Vec::new(),
+            layer_shader_params: HashMap::default(),
             obstacle_cache: RefCell::new(None),
             profile: std::env::var_os("KLIKCORE_PROFILE").map(|_| RefCell::new(HashMap::default())),
             ace_profile: (std::env::var("KLIKCORE_PROFILE").as_deref() == Ok("ace")).then(|| RefCell::new(HashMap::default())),
@@ -441,6 +461,87 @@ impl Runtime {
     /// A layer's state for drawing: shown (None = the frame's own setting), opacity, tint.
     pub fn layer_fx(&self, layer: usize) -> LayerFx {
         self.layer_fx.get(&layer).copied().unwrap_or_default()
+    }
+
+    /// Resolve a Fusion 2.5+ shader reference plus any runtime parameter overrides.
+    pub fn resolve_shader(
+        &self,
+        sref: &crate::ctf_loader::shaders::ShaderRef,
+        overrides: &[(String, Value)],
+    ) -> Option<crate::render::scene::SceneShader> {
+        let def = self.game.shaders.get(sref.shader_idx)?;
+        let mut params = Vec::with_capacity(def.params.len());
+        for (k, (name, kind)) in def.params.iter().enumerate() {
+            let raw = sref.params.get(k).copied().unwrap_or(0);
+            let mut f = match *kind {
+                0 => (raw as i32) as f32,
+                1 | 3 => f32::from_bits(raw),
+                _ => 0.0,
+            };
+            let mut col = if *kind == 2 {
+                [
+                    (raw & 0xFF) as f32 / 255.0,
+                    ((raw >> 8) & 0xFF) as f32 / 255.0,
+                    ((raw >> 16) & 0xFF) as f32 / 255.0,
+                    1.0,
+                ]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            };
+            if let Some((_, ov)) = overrides.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                if *kind == 2 {
+                    let v = ov.as_i32() as u32;
+                    col = [
+                        (v & 0xFF) as f32 / 255.0,
+                        ((v >> 8) & 0xFF) as f32 / 255.0,
+                        ((v >> 16) & 0xFF) as f32 / 255.0,
+                        1.0,
+                    ];
+                } else {
+                    f = ov.as_f64() as f32;
+                }
+            }
+            params.push((name.clone(), f, col));
+        }
+        for (name, ov) in overrides {
+            if !params.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(name)) {
+                let v = ov.as_i32() as u32;
+                let col = [
+                    (v & 0xFF) as f32 / 255.0,
+                    ((v >> 8) & 0xFF) as f32 / 255.0,
+                    ((v >> 16) & 0xFF) as f32 / 255.0,
+                    1.0,
+                ];
+                params.push((name.clone(), ov.as_f64() as f32, col));
+            }
+        }
+        Some(crate::render::scene::SceneShader {
+            name: def.name.clone(),
+            bg_tex: def.bg_tex,
+            params,
+        })
+    }
+
+    /// Ink effect id of layer `layer` from FrameLayerEffects (0 = none, 11 = subtract, 13 = shader).
+    pub fn layer_ink_effect(&self, layer: usize) -> u16 {
+        self.frame()
+            .layers
+            .get(layer)
+            .and_then(|l| l.effect.as_ref())
+            .map_or(0, |e| e.effect_id())
+    }
+
+    /// Resolved custom shader of layer `layer`, if any.
+    pub fn layer_shader(&self, layer: usize) -> Option<crate::render::scene::SceneShader> {
+        let sref = self.frame().layers.get(layer)?.effect.as_ref()?.shader.as_ref()?;
+        let ov = self.layer_shader_params.get(&layer).map(|v| v.as_slice()).unwrap_or(&[]);
+        self.resolve_shader(sref, ov)
+    }
+
+    /// Resolved whole-frame custom shader (e.g. CRT.fx), if any.
+    pub fn frame_shader(&self) -> Option<crate::render::scene::SceneShader> {
+        let sref = self.frame().effect.as_ref()?.shader.as_ref()?;
+        self.resolve_shader(sref, &self.frame_shader_params)
     }
 
     /// Re-order the objects (not backdrops) so ones lower on screen are in front. They keep
@@ -534,6 +635,8 @@ impl Runtime {
         self.named_timers.clear();
         self.timers_fired.clear();
         self.frame_tint = [255; 3];
+        self.frame_shader_params.clear();
+        self.layer_shader_params.clear();
         self.next_z = 0;
         self.min_z = 0;
         self.tick = 0;
@@ -770,6 +873,9 @@ impl Runtime {
             let mut keys = self.ext_shared.keys.borrow_mut();
             keys.clear();
             keys.extend(input.down.iter().copied());
+            let mut pressed = self.ext_shared.keys_pressed.borrow_mut();
+            pressed.clear();
+            pressed.extend(input.pressed.iter().copied());
         }
         let dt = 1000.0 / self.frame_rate as f64;
         self.audio.update(dt);
@@ -857,7 +963,6 @@ impl Runtime {
         }
         self.triggered_pass = events::Trigger::None;
         self.run_events(input, None);
-        self.group_just_activated.clear();
         self.timers_fired.clear();
         for w in self.instances.iter_mut().filter_map(|i| i.widget.as_mut()) {
             w.clear_events();
@@ -1374,21 +1479,11 @@ impl Runtime {
     fn set_group_enabled(&mut self, id: u16, on: bool) {
         if on {
             if self.groups_disabled.remove(&id) {
-                // Find the group header event so "on group activation" can fire.
-                for (gi, g) in self.events.groups.iter().enumerate() {
-                    let is_header = g.conditions.first().is_some_and(|c| {
-                        c.num == -10
-                            && matches!(c.params.first().map(|p| &p.value),
-                                Some(crate::ctf_loader::events::Param::Group { id: gid, .. }) if *gid == id)
-                    });
-                    if is_header {
-                        // The first event inside the group carries the activation trigger.
-                        self.group_just_activated.insert(gi as u32 + 1);
-                    }
-                }
+                self.group_just_activated.insert(id as u32);
             }
         } else {
             self.groups_disabled.insert(id);
+            self.group_just_activated.remove(&(id as u32));
         }
     }
 
@@ -1718,6 +1813,13 @@ impl Runtime {
                 ObjectKind::Text => format!("{}: {}", obj.name, inst.text),
                 _ => obj.name.clone(),
             };
+            let shader = if inst.ink_effect == 13 {
+                obj.shader
+                    .as_ref()
+                    .and_then(|sref| self.resolve_shader(sref, &inst.shader_params))
+            } else {
+                None
+            };
             v.push((
                 inst.z,
                 SceneItem {
@@ -1727,6 +1829,7 @@ impl Runtime {
                     visual,
                     tint: inst.tint,
                     ink_effect: inst.ink_effect,
+                    shader,
                     visible: inst.visible,
                     background: inst.background,
                     label,
