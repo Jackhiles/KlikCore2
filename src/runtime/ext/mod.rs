@@ -33,13 +33,20 @@ pub struct Shared {
     gsx: gsx::Store,
     /// Keys held this tick (for extensions that test the keyboard).
     pub keys: ctrlx::Keys,
+    /// Keys pressed on this tick's edge (for Control X condition 1 / -82).
+    pub keys_pressed: ctrlx::Keys,
     /// Ticks run so far (for extensions with events that fire on a later tick).
     pub tick: std::rc::Rc<std::cell::Cell<u64>>,
 }
 
 impl Default for Shared {
     fn default() -> Self {
-        Self { gsx: gsx::new_store(), keys: Default::default(), tick: Default::default() }
+        Self {
+            gsx: gsx::new_store(),
+            keys: Default::default(),
+            keys_pressed: Default::default(),
+            tick: Default::default(),
+        }
     }
 }
 
@@ -100,7 +107,10 @@ pub fn create(name: &str, data: Option<&[u8]>, shared: &Shared) -> Option<Box<dy
         "kcini" => Some(Box::new(ini::Ini::default())),
         "ini++15" => Some(Box::new(ini::IniPlus::from_data(data))),
         "kcarray" => Some(Box::new(kcarray::KcArray::from_data(data))),
-        "ctrlx" => Some(Box::new(ctrlx::ControlX { keys: shared.keys.clone() })),
+        "ctrlx" => Some(Box::new(ctrlx::ControlX {
+            keys: shared.keys.clone(),
+            pressed: shared.keys_pressed.clone(),
+        })),
         "key" => Some(Box::new(ctrlx::KeyObject { keys: shared.keys.clone() })),
         "joystick" => Some(Box::new(joystick::Joypad)),
         // Japanese text input mode: nothing to do.
@@ -129,7 +139,7 @@ pub fn create(name: &str, data: Option<&[u8]>, shared: &Shared) -> Option<Box<dy
         // so games use their keyboard / mouse controls (gamepads drive those through
         // KlikCore's own controller support).
         "ultimatefullscreen" | "xboxgamepad" | "joystick2" | "bettercontrollers" | "sunkencamera" => Some(Box::new(inert::Inert)),
-        "kcwctrl" | "drpc" | "hiddenproperties" | "android" | "inappandroid" | "xna" | "androidplus" | "multipletouch" => {
+        "kcwctrl" | "drpc" | "hiddenproperties" | "android" | "inappandroid" | "xna" | "androidplus" | "multipletouch" | "playstation" | "xboxoneextension" => {
             Some(Box::new(inert::Inert))
         }
         _ => None,

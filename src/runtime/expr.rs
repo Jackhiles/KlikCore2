@@ -151,7 +151,16 @@ impl<'a> Eval<'a> {
                 7 => Value::Str(rt.files.app_directory()),
                 8 => Value::Str(rt.files.app_path()),
                 9 => Value::Str(rt.files.app_file.to_string_lossy().into_owned()),
-                56 | 57 => Value::Str(std::env::temp_dir().to_string_lossy().into_owned()),
+                39 => Value::Str(String::new()),
+                56 => Value::Str(std::env::temp_dir().to_string_lossy().into_owned()),
+                57 => {
+                    let arg = s(0);
+                    if arg.is_empty() {
+                        Value::Str(std::env::temp_dir().to_string_lossy().into_owned())
+                    } else {
+                        Value::Str(arg)
+                    }
+                }
                 5 => {
                     let v = s(0).trim().parse::<f64>().unwrap_or(0.0);
                     Value::number(v, v.fract() != 0.0)
@@ -204,9 +213,12 @@ impl<'a> Eval<'a> {
                         a.get(1).cloned().unwrap_or_default()
                     }
                 }
-                42 => Value::Int(
-                    (f(0) as i32 & 255) | (f(1) as i32 & 255) << 8 | (f(2) as i32 & 255) << 16,
-                ),
+                42 => {
+                    let r = f(0).round().clamp(0.0, 255.0) as i32;
+                    let g = f(1).round().clamp(0.0, 255.0) as i32;
+                    let b = f(2).round().clamp(0.0, 255.0) as i32;
+                    Value::Int(r | (g << 8) | (b << 16))
+                }
                 43 => Value::Int(f(0) as i32 & 255),
                 44 => Value::Int((f(0) as i32 >> 8) & 255),
                 45 => Value::Int((f(0) as i32 >> 16) & 255),
@@ -236,6 +248,8 @@ impl<'a> Eval<'a> {
                     let span = (hi - lo + 1).max(1) as u32;
                     Value::Int((lo + rt.random(span) as i64) as i32)
                 }
+                // Fusion 2.5+: RuntimeName$ ("Windows", "Playstation 4", "Xbox One", "Switch", ...).
+                67 => Value::Str("Windows".into()),
                 n => rt.note_unimplemented(format!("expr -1/{n}"), Value::Int(0)),
             },
             -3 => match t.num {

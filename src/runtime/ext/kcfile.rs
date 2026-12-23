@@ -22,6 +22,7 @@ impl Extension for FileObject {
         let path = arg_s(args, 0);
         let path = path.trim_end_matches(['\\', '/']);
         match idx {
+            1 => Some(fs.exists(path) || fs.dir_exists(path)),
             4 => Some(fs.exists(path)),
             5 => Some(fs.dir_exists(path)),
             _ => None,
@@ -48,9 +49,17 @@ impl Extension for FileObject {
         true
     }
 
-    fn expression(&self, idx: usize, _args: &[Value], _fs: &SaveFs) -> Option<Value> {
+    fn expression(&self, idx: usize, _args: &[Value], fs: &SaveFs) -> Option<Value> {
         match idx {
             27 => Some(Value::Str(documents())),
+            28 => {
+                let appdata = fs
+                    .appdata
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().trim_end_matches(['\\', '/']).to_string())
+                    .unwrap_or_else(|| crate::runtime::files::PROTON_APPDATA.to_string());
+                Some(Value::Str(appdata))
+            }
             _ => None,
         }
     }

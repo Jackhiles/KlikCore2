@@ -19,6 +19,7 @@ pub type Keys = Rc<RefCell<HashSet<u16>>>;
 
 pub struct ControlX {
     pub keys: Keys,
+    pub pressed: Keys,
 }
 
 /// Windows virtual-key code for a key name as Windows' key-name API spells it.
@@ -116,13 +117,18 @@ impl Extension for KeyObject {
 
 impl Extension for ControlX {
     fn condition(&self, idx: usize, args: &[Value], _cmp: Comparison, _fs: &SaveFs) -> Option<bool> {
+        let has_key = |set: &Keys, name: &str| {
+            vk_for_name(name).is_some_and(|vk| {
+                let keys = set.borrow();
+                keys.contains(&vk)
+                    || matches!(vk, 0x10..=0x12)
+                        && keys.iter().any(|k| (0xA0..=0xA5).contains(k) && (k - 0xA0) / 2 == vk - 0x10)
+            })
+        };
         match idx {
-            0 => Some(vk_for_name(&arg_s(args, 0)).is_some_and(|vk| {
-                let keys = self.keys.borrow();
-                // Shift / Ctrl / Alt by name match either side.
-                keys.contains(&vk) || matches!(vk, 0x10..=0x12) && keys.iter().any(|k| (0xA0..=0xA5).contains(k) && (k - 0xA0) / 2 == vk - 0x10)
-            })),
-            4 | 9 => Some(self.keys.borrow().iter().any(|&k| k > 6)),
+            0 => Some(has_key(&self.keys, &arg_s(args, 0))),
+            1 => Some(has_key(&self.pressed, &arg_s(args, 0))),
+            4 | 9 => Some(self.keys.borrow().iter().any(|&k| k > 6) || self.pressed.borrow().iter().any(|&k| k > 6)),
             5 => Some(self.keys.borrow().contains(&(arg_i(args, 0).clamp(0, 255) as u16))),
             _ => Some(false),
         }
@@ -154,5 +160,25 @@ mod tests {
         assert_eq!(vk_for_name("Down"), Some(0x28));
         assert_eq!(vk_for_name("F5"), Some(0x74));
         assert_eq!(vk_for_name("nonsense"), None);
+    }
+
+    #[test]
+    fn control_x_held_vs_just_pressed() {
+        use super::{ControlX, Extension};
+        use crate::ctf_loader::events::Comparison;
+        use crate::runtime::files::SaveFs;
+        use crate::runtime::value::Value;
+        use std::cell::RefCell;
+        use std::collections::HashSet;
+        use std::path::{Path, PathBuf};
+        use std::rc::Rc;
+
+        let fs = SaveFs::new(Path::new("/g/a.exe"), PathBuf::from("S"));
+        let keys = Rc::new(RefCell::new(HashSet::from([0x20u16])));
+        let pressed = Rc::new(RefCell::new(HashSet::from([0x0Du16])));
+        let cx = ControlX { keys, pressed };
+        assert_eq!(cx.condition(0, &[Value::Str("Space".into())], Comparison::Equal, &fs), Some(true));
+        assert_eq!(cx.condition(1, &[Value::Str("Space".into())], Comparison::Equal, &fs), Some(false));
+        assert_eq!(cx.condition(1, &[Value::Str("Return".into())], Comparison::Equal, &fs), Some(true));
     }
 }

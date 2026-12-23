@@ -1076,6 +1076,7 @@ impl Viewer {
     fn on_frame_changed(&mut self) {
         self.shown_frame = self.rt.frame_log.len();
         self.scroll = Vec2::ZERO;
+        self.tick_acc = 0.0;
         self.layer_off = vec![false; self.rt.frame().layers.len().max(1)];
         let line = format!("frame {} \"{}\"", self.rt.frame_index, self.rt.frame().name);
         self.log.line(&line);
@@ -1430,6 +1431,22 @@ impl Viewer {
         while self.tick_acc >= dt && self.running {
             self.tick_acc -= dt;
             self.step();
+        }
+        // In Clickteam Fusion 2.5, a newly loaded frame executes its initial
+        // Start of Frame (tick 0) pass before it is rendered for the first time.
+        // Without this, a Jump to frame at the end of a tick leaves the new frame
+        // at tick 0 (editor camera position, unscaled FADE/overlay objects) and
+        // draws that uninitialized frame once before Start of Frame runs.
+        let mut init_steps = 0;
+        while self.running
+            && !self.rt.finished
+            && self.rt.tick == 0
+            && self.rt.transition.is_none()
+            && init_steps < 8
+        {
+            self.step();
+            self.tick_acc = 0.0;
+            init_steps += 1;
         }
         for (path, args) in std::mem::take(&mut self.rt.launch_requests) {
             self.launch_program(&path, &args);
@@ -1900,8 +1917,10 @@ impl Viewer {
                 } else {
                     face.as_deref().and_then(|n| self.fonts.installed(n)).or(f)
                 };
-                // Japanese / Chinese / Korean text in a font without those characters.
-                let f = if text::has_cjk(text) { self.fonts.cjk().or(f) } else { f };
+                // Japanese / Chinese / Korean text in a font without those characters
+                // (keep an embedded font such as Silver.ttf which carries its own CJK glyphs).
+                let is_embedded = face.as_deref().is_some_and(text::has_embedded);
+                let f = if text::has_cjk(text) && !is_embedded { self.fonts.cjk().or(f) } else { f };
                 let px = size_override.unwrap_or(px);
                 let mut c = rgba(*color);
                 c.a = item.tint[3] as f32 / 255.0;

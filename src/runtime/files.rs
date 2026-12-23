@@ -28,6 +28,8 @@ pub struct SaveFs {
     pub isolated: bool,
     /// Original files already noted in ORIGINALS_LIST this session.
     noted: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Embedded binary files from chunk 0x2238 (normalized path, basename, data).
+    binary_files: std::sync::Arc<Vec<(String, String, crate::ctf_loader::Blob)>>,
 }
 
 /// In a save folder: the game paths of original files the game has read (one per line),
@@ -241,7 +243,33 @@ impl SaveFs {
             virtual_store,
             isolated: false,
             noted: Default::default(),
+            binary_files: std::sync::Arc::new(Vec::new()),
         }
+    }
+
+    /// Attach embedded binary files (chunk 0x2238) so games can read them by path or basename.
+    pub fn with_binary_files(mut self, files: &[(String, crate::ctf_loader::Blob)]) -> Self {
+        let entries = files
+            .iter()
+            .map(|(name, blob)| {
+                let n = norm(name);
+                let base = n.rsplit('\\').next().unwrap_or(&n).to_string();
+                (n, base, blob.clone())
+            })
+            .collect();
+        self.binary_files = std::sync::Arc::new(entries);
+        self
+    }
+
+    /// Look up an embedded binary file by full normalized path or basename.
+    pub fn find_binary(&self, path: &str) -> Option<&[u8]> {
+        let n = norm(path);
+        let base = n.rsplit('\\').next().unwrap_or(&n);
+        self.binary_files
+            .iter()
+            .find(|(full, _, _)| *full == n)
+            .or_else(|| self.binary_files.iter().find(|(_, b, _)| !base.is_empty() && b == base))
+            .map(|(_, _, blob)| &blob[..])
     }
 
     /// With the original game's Proton prefix (`.../pfx/drive_c`), for the save manager.
@@ -329,11 +357,13 @@ impl SaveFs {
         if let Ok(b) = std::fs::read(self.sandboxed(path)) {
             return Some(b);
         }
-        let b = self.real_allowed(path).then(|| std::fs::read(self.real(path)).ok()).flatten()?;
-        if !self.isolated {
-            self.note_original(path);
+        if let Some(b) = self.real_allowed(path).then(|| std::fs::read(self.real(path)).ok()).flatten() {
+            if !self.isolated {
+                self.note_original(path);
+            }
+            return Some(b);
         }
-        Some(b)
+        self.find_binary(path).map(|b| b.to_vec())
     }
 
     /// Read a game data file (a sound, an image) the same way, without counting it as a save.
@@ -341,6 +371,7 @@ impl SaveFs {
         std::fs::read(self.sandboxed(path))
             .ok()
             .or_else(|| self.real_allowed(path).then(|| std::fs::read(self.real(path)).ok()).flatten())
+            .or_else(|| self.find_binary(path).map(|b| b.to_vec()))
     }
 
     /// Remember that the game read an original file (see ORIGINALS_LIST).
@@ -430,7 +461,9 @@ impl SaveFs {
     }
 
     pub fn exists(&self, path: &str) -> bool {
-        self.sandboxed(path).is_file() || (self.real_allowed(path) && self.real(path).is_file())
+        self.sandboxed(path).is_file()
+            || (self.real_allowed(path) && self.real(path).is_file())
+            || self.find_binary(path).is_some()
     }
 
     /// A folder exists (in the save folder, or at the real location).
@@ -509,5 +542,17 @@ mod tests {
             PathBuf::from("S").join("app").join("saves").join("a.ini")
         );
         assert!(!fs.sandboxed("..\\..\\evil").starts_with(".."));
+    }
+
+    #[test]
+    fn embedded_binary_files_found_by_full_path_or_basename() {
+        let blob = crate::ctf_loader::Blob::new(b"hello-bin".to_vec());
+        let fs = SaveFs::new(Path::new("/games/x/game.exe"), PathBuf::from("S"))
+            .with_binary_files(&[(r"C:\Assets\dialogue_en.ini".into(), blob)]);
+        assert!(fs.exists(r"C:\Assets\dialogue_en.ini"));
+        assert!(fs.exists("dialogue_en.ini"));
+        assert!(!fs.exists("missing.ini"));
+        assert_eq!(fs.read(r"c:/assets/dialogue_en.ini").as_deref(), Some(b"hello-bin".as_slice()));
+        assert_eq!(fs.read_asset("dialogue_en.ini").as_deref(), Some(b"hello-bin".as_slice()));
     }
 }

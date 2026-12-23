@@ -33,6 +33,18 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use value::Value;
 
+/// Optional upper bound on game frame rate via `KLIKCORE_MAX_FPS` (useful on 60 Hz displays).
+pub(crate) fn max_fps_cap() -> u32 {
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("KLIKCORE_MAX_FPS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(1000)
+            .clamp(1, 1000)
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameChange {
     Jump(usize),
@@ -273,7 +285,7 @@ pub struct Runtime {
     /// Native extension implementations, one per extension type (they persist across frames).
     /// Native extension state per object (two Ini objects keep separate files).
     exts: HashMap<u16, Box<dyn ext::Extension>>,
-    ext_shared: ext::Shared,
+    pub(crate) ext_shared: ext::Shared,
     /// State of "global" objects, carried into the next frame that has them.
     globals: HashMap<u16, GlobalObjectState>,
     /// True while running the "end of frame" events before a frame change.
@@ -349,7 +361,8 @@ impl Runtime {
         let files = files::SaveFs::new(
             &game.path,
             save_root.unwrap_or_else(|| files::default_save_root(&title)),
-        );
+        )
+        .with_binary_files(&game.binary_files);
         let mut qualifiers: HashMap<u16, Vec<u16>> = HashMap::default();
         for o in &game.objects {
             if let ObjectProperties::Common(c) = &o.props {
@@ -362,8 +375,9 @@ impl Runtime {
             game.header.window_width.max(1) as f64,
             game.header.window_height.max(1) as f64,
         );
+        let max_fps = max_fps_cap();
         let mut rt = Runtime {
-            frame_rate: game.header.frame_rate.clamp(1, 1000),
+            frame_rate: game.header.frame_rate.clamp(1, max_fps),
             global_values: game.global_values.iter().map(|&v| Value::Int(v)).collect(),
             global_strings: game.global_strings.clone(),
             score: [game.header.initial_score as i32; 4],
@@ -770,6 +784,9 @@ impl Runtime {
             let mut keys = self.ext_shared.keys.borrow_mut();
             keys.clear();
             keys.extend(input.down.iter().copied());
+            let mut pressed = self.ext_shared.keys_pressed.borrow_mut();
+            pressed.clear();
+            pressed.extend(input.pressed.iter().copied());
         }
         let dt = 1000.0 / self.frame_rate as f64;
         self.audio.update(dt);
@@ -857,7 +874,6 @@ impl Runtime {
         }
         self.triggered_pass = events::Trigger::None;
         self.run_events(input, None);
-        self.group_just_activated.clear();
         self.timers_fired.clear();
         for w in self.instances.iter_mut().filter_map(|i| i.widget.as_mut()) {
             w.clear_events();
@@ -1374,21 +1390,11 @@ impl Runtime {
     fn set_group_enabled(&mut self, id: u16, on: bool) {
         if on {
             if self.groups_disabled.remove(&id) {
-                // Find the group header event so "on group activation" can fire.
-                for (gi, g) in self.events.groups.iter().enumerate() {
-                    let is_header = g.conditions.first().is_some_and(|c| {
-                        c.num == -10
-                            && matches!(c.params.first().map(|p| &p.value),
-                                Some(crate::ctf_loader::events::Param::Group { id: gid, .. }) if *gid == id)
-                    });
-                    if is_header {
-                        // The first event inside the group carries the activation trigger.
-                        self.group_just_activated.insert(gi as u32 + 1);
-                    }
-                }
+                self.group_just_activated.insert(id as u32);
             }
         } else {
             self.groups_disabled.insert(id);
+            self.group_just_activated.remove(&(id as u32));
         }
     }
 

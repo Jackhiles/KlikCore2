@@ -275,6 +275,7 @@ pub fn load(file: Blob, path: PathBuf) -> Result<GameData> {
         sounds,
         music,
         fonts: Default::default(),
+        binary_files: Vec::new(),
         chunks: Vec::new(),
         warnings,
         icon: None,
