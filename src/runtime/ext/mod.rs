@@ -15,6 +15,7 @@ mod kcfile;
 mod kcarray;
 mod misc;
 mod moo;
+pub mod xboxgamepad;
 
 use super::files::SaveFs;
 use super::value::Value;
@@ -37,6 +38,8 @@ pub struct Shared {
     pub keys_pressed: ctrlx::Keys,
     /// Ticks run so far (for extensions with events that fire on a later tick).
     pub tick: std::rc::Rc<std::cell::Cell<u64>>,
+    /// Live player-1 gamepad state for XBOXGamepad.mfx.
+    pub xbox_pad: xboxgamepad::SharedXboxPad,
 }
 
 impl Default for Shared {
@@ -46,6 +49,7 @@ impl Default for Shared {
             keys: Default::default(),
             keys_pressed: Default::default(),
             tick: Default::default(),
+            xbox_pad: Default::default(),
         }
     }
 }
@@ -107,10 +111,7 @@ pub fn create(name: &str, data: Option<&[u8]>, shared: &Shared) -> Option<Box<dy
         "kcini" => Some(Box::new(ini::Ini::default())),
         "ini++15" => Some(Box::new(ini::IniPlus::from_data(data))),
         "kcarray" => Some(Box::new(kcarray::KcArray::from_data(data))),
-        "ctrlx" => Some(Box::new(ctrlx::ControlX {
-            keys: shared.keys.clone(),
-            pressed: shared.keys_pressed.clone(),
-        })),
+        "ctrlx" => Some(Box::new(ctrlx::ControlX { keys: shared.keys.clone(), pressed: shared.keys_pressed.clone() })),
         "key" => Some(Box::new(ctrlx::KeyObject { keys: shared.keys.clone() })),
         "joystick" => Some(Box::new(joystick::Joypad)),
         // Japanese text input mode: nothing to do.
@@ -138,7 +139,8 @@ pub fn create(name: &str, data: Option<&[u8]>, shared: &Shared) -> Option<Box<dy
         // SDL Joystick (BetterControllers) and webcam objects (SunkenCamera) report no device,
         // so games use their keyboard / mouse controls (gamepads drive those through
         // KlikCore's own controller support).
-        "ultimatefullscreen" | "xboxgamepad" | "joystick2" | "bettercontrollers" | "sunkencamera" => Some(Box::new(inert::Inert)),
+        "xboxgamepad" => Some(Box::new(xboxgamepad::XboxGamepad { state: shared.xbox_pad.clone() })),
+        "ultimatefullscreen" | "joystick2" | "bettercontrollers" | "sunkencamera" => Some(Box::new(inert::Inert)),
         "kcwctrl" | "drpc" | "hiddenproperties" | "android" | "inappandroid" | "xna" | "androidplus" | "multipletouch" | "playstation" | "xboxoneextension" => {
             Some(Box::new(inert::Inert))
         }

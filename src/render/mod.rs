@@ -83,6 +83,16 @@ pub fn window_conf(g: &GameData, s: &settings::Settings) -> Conf {
                 icon
             })
             .or_else(crate::launcher::window_icon),
+        platform: macroquad::miniquad::conf::Platform {
+            linux_backend: if std::env::var_os("DISPLAY").is_none()
+                && std::env::var_os("WAYLAND_DISPLAY").is_some()
+            {
+                macroquad::miniquad::conf::LinuxBackend::WaylandWithX11Fallback
+            } else {
+                macroquad::miniquad::conf::LinuxBackend::X11WithWaylandFallback
+            },
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
@@ -1237,7 +1247,50 @@ impl Viewer {
         let view = self.view_size();
         let scroll = self.current_scroll();
         let frame = self.rt.frame_index;
-        self.pad.apply(&mut self.input, frame, view, |p| (p - origin) / (size / view), scroll);
+        let uses_xbox = self
+            .rt
+            .game
+            .extensions
+            .iter()
+            .any(|e| e.name.eq_ignore_ascii_case("xboxgamepad"));
+        if let Some(p) = self.pad.poll_raw() {
+            use gilrs::Button;
+            static HOTKEY_EXIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let hotkey_exit = *HOTKEY_EXIT.get_or_init(|| {
+                std::env::var_os("KLIKCORE_HOTKEY_EXIT").is_some()
+            });
+            if hotkey_exit && p.pressed(Button::Select) && p.pressed(Button::Start) {
+                self.rt.finished = true;
+            }
+            if uses_xbox {
+                let mut st = self.rt.ext_shared.xbox_pad.borrow_mut();
+                st.connected = true;
+                st.a = p.pressed(Button::South);
+                st.b = p.pressed(Button::East);
+                st.x = p.pressed(Button::West);
+                st.y = p.pressed(Button::North);
+                st.lb = p.pressed(Button::LeftTrigger);
+                st.rb = p.pressed(Button::RightTrigger);
+                st.lstick = p.pressed(Button::LeftThumb);
+                st.rstick = p.pressed(Button::RightThumb);
+                st.start = p.pressed(Button::Start);
+                st.back = p.pressed(Button::Select);
+                st.dpad_up = p.pressed(Button::DPadUp);
+                st.dpad_down = p.pressed(Button::DPadDown);
+                st.dpad_left = p.pressed(Button::DPadLeft);
+                st.dpad_right = p.pressed(Button::DPadRight);
+                st.lx = (p.left.x * 100.0).clamp(-100.0, 100.0).round() as i32;
+                st.ly = (-p.left.y * 100.0).clamp(-100.0, 100.0).round() as i32;
+                st.rx = (p.right.x * 100.0).clamp(-100.0, 100.0).round() as i32;
+                st.ry = (-p.right.y * 100.0).clamp(-100.0, 100.0).round() as i32;
+                st.lt = (p.triggers.0 * 100.0).clamp(0.0, 100.0).round() as i32;
+                st.rt = (p.triggers.1 * 100.0).clamp(0.0, 100.0).round() as i32;
+            } else {
+                self.pad.apply_state(&p, &mut self.input, frame, view, |pt| (pt - origin) / (size / view), scroll);
+            }
+        } else if uses_xbox {
+            *self.rt.ext_shared.xbox_pad.borrow_mut() = Default::default();
+        }
     }
 
     /// Debug keys. Function keys and Ctrl combinations are reserved for the viewer;
